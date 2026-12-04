@@ -9,7 +9,8 @@ const USAGE: &str = "\
 terminal_choice — fill a form in the terminal, get the answers as TOML on stdout
 
   terminal_choice --file FORM.toml [--run-checks]
-  terminal_choice [--title T] [--comment TEXT] [--checkbox SPEC] [--radio SPEC] [--text SPEC] …
+  terminal_choice [--title T] [--comment TEXT] [--checkbox SPEC] [--radio SPEC] [--stepper SPEC]
+                  [--text SPEC] [--file-name SPEC] …
 
 --run-checks answers a file's check_if / enabled_if predicates by running each as a shell
 command: exit 0 means yes. Off by default — a definition file is someone's shell to run.
@@ -17,9 +18,11 @@ command: exit 0 means yes. Off by default — a definition file is someone's she
 Field flags build the form in the order given. SPEC grammars:
   --checkbox \"Label: opt, opt, …\"     pre-check with a trailing   = opt, opt
   --radio    \"Label: opt, opt, …\"     pre-choose with a trailing  = opt
+  --stepper  \"Label: opt, opt, …\"     open on a trailing          = opt  (else the first)
   --text     \"Label\"                  pre-fill with               = value
+  --file-name \"Label\"                 as --text, taking only what a file's name can be
 
-Keys: ↑/↓ move · space picks · enter next/submit · esc cancels (exit 1, no output)";
+Keys: ↑/↓ move · space picks · ←/→ step a stepper · enter next/submit · esc cancels (exit 1, no output)";
 
 /// Whether `check` succeeds as a shell command. Output is discarded — a predicate answers with
 /// its status, and an installer-detection one-liner's chatter is not this form's business.

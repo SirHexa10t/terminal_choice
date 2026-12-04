@@ -3,7 +3,7 @@
 //! whichever door was used.
 
 use crate::comments::{self, Comments};
-use crate::{Choice, Condition, Form, Item, Warning};
+use crate::{Accepts, Choice, Condition, Form, Item, Warning};
 
 /// How a definition's `check_if` / `enabled_if` predicates get answered — or `None` when nobody
 /// offered to answer them. The strings are opaque here: what "path:zed" means is the caller's
@@ -130,10 +130,33 @@ pub(crate) fn from_toml(text: &str, resolve: Resolver) -> Result<Form, String> {
                     .transpose()?
                     .unwrap_or_default()
                     .to_string(),
+                accepts: match entry.get("accepts").map(toml::Value::as_str) {
+                    None | Some(Some("anything")) => Accepts::Anything,
+                    Some(Some("file-name")) => Accepts::FileName,
+                    Some(_) => {
+                        return Err(at("`accepts` is \"anything\" (the default) or \"file-name\""))
+                    }
+                },
             }),
+            "stepper" => {
+                let label = field("label")?.to_string();
+                let options = _values(entry, &at)?;
+                // A stepper always holds a value: the first, unless the file names another.
+                let chosen = match entry.get("chosen") {
+                    None => 0,
+                    Some(value) => {
+                        let name =
+                            value.as_str().ok_or_else(|| at("`chosen` must be a string"))?;
+                        options.iter().position(|option| option == name).ok_or_else(|| {
+                            at(&format!("`chosen` names {name:?}, not an option"))
+                        })?
+                    }
+                };
+                form.items.push(Item::Stepper { label, options, chosen });
+            }
             other => {
                 return Err(at(&format!(
-                    "unknown kind {other:?} — the kinds are comment, checkboxes, radio, text"
+                    "unknown kind {other:?} — the kinds are comment, checkboxes, radio, stepper, text"
                 )))
             }
         }
@@ -226,23 +249,33 @@ fn _condition(value: &toml::Value, at: &dyn Fn(&str) -> String) -> Result<Condit
 /// rather than wrong — the worst way for a caution to fail. Refused here, where the typo is, the
 /// same way a stale `checked = […]` pre-selection is.
 fn _reject_unknown_targets(form: &Form, condition: &Condition) -> Result<(), String> {
-    let group = |label: &str, radio: bool| -> Result<&Vec<Choice>, String> {
+    // The option names of the group `label` — a checkbox group's, or the one-of-several kinds',
+    // a radio's or a stepper's, which a `chosen` condition names alike.
+    let group = |label: &str, radio: bool| -> Result<Vec<&str>, String> {
+        fn names(options: &[Choice]) -> Vec<&str> {
+            options.iter().map(|o| o.name.as_str()).collect()
+        }
         form.items
             .iter()
             .find_map(|item| match item {
                 Item::Checkboxes { label: name, options, .. } if !radio && name == label => {
-                    Some(options)
+                    Some(names(options))
                 }
-                Item::Radio { label: name, options, .. } if radio && name == label => Some(options),
+                Item::Radio { label: name, options, .. } if radio && name == label => {
+                    Some(names(options))
+                }
+                Item::Stepper { label: name, options, .. } if radio && name == label => {
+                    Some(options.iter().map(String::as_str).collect())
+                }
                 _ => None,
             })
-            .ok_or_else(|| {
-                let kind = if radio { "radio" } else { "checkbox" };
-                format!("no {kind} group is labelled {label:?}")
+            .ok_or_else(|| match radio {
+                true => format!("no radio group or stepper is labelled {label:?}"),
+                false => format!("no checkbox group is labelled {label:?}"),
             })
     };
-    let known = |options: &[Choice], wanted: &[String]| -> Result<(), String> {
-        match wanted.iter().find(|want| !options.iter().any(|o| o.name == **want)) {
+    let known = |options: Vec<&str>, wanted: &[String]| -> Result<(), String> {
+        match wanted.iter().find(|want| !options.contains(&want.as_str())) {
             Some(stray) => Err(format!("{stray:?} is not one of that group's options")),
             None => Ok(()),
         }
@@ -259,6 +292,22 @@ fn _reject_unknown_targets(form: &Form, condition: &Condition) -> Result<(), Str
         }
         Condition::Not(one) => _reject_unknown_targets(form, one),
     }
+}
+
+/// A stepper's `options`: plain strings, at least one — values, which carry nothing more.
+fn _values(entry: &toml::value::Table, at: &impl Fn(&str) -> String) -> Result<Vec<String>, String> {
+    let listed = entry
+        .get("options")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| at("missing `options` array"))?;
+    if listed.is_empty() {
+        return Err(at("`options` may not be empty"));
+    }
+    listed
+        .iter()
+        .map(|value| value.as_str().map(str::to_string))
+        .collect::<Option<_>>()
+        .ok_or_else(|| at("a stepper's options are strings"))
 }
 
 /// One `options` array, read into everything a choice group needs: the texts, the sub-titles the
@@ -369,18 +418,31 @@ pub(crate) fn from_args(args: impl Iterator<Item = String>) -> Result<Form, Stri
                 let group = Choices { options, headings, enabled, checked };
                 form.items.push(Item::Radio { label, chosen, options: group.rows() });
             }
-            "--text" => {
-                let spec = value("--text")?;
+            "--stepper" => {
+                let (label, options, picked) = _choice_spec(&value("--stepper")?)?;
+                let chosen = match picked.as_slice() {
+                    [] => 0,
+                    [one] => options.iter().position(|option| option == one).ok_or_else(|| {
+                        format!("--stepper {label:?}: {one:?} is not an option")
+                    })?,
+                    _ => return Err(format!("--stepper {label:?}: it holds one value")),
+                };
+                form.items.push(Item::Stepper { label, options, chosen });
+            }
+            flag @ ("--text" | "--file-name") => {
+                let spec = value(flag)?;
                 let (label, prefill) = match spec.split_once('=') {
                     Some((label, prefill)) => (label.trim().to_string(), prefill.trim().to_string()),
                     None => (spec.trim().to_string(), String::new()),
                 };
-                form.items.push(Item::Text { label, value: prefill });
+                let accepts = if flag == "--file-name" { Accepts::FileName } else { Accepts::Anything };
+                form.items.push(Item::Text { label, value: prefill, accepts });
             }
             other => {
                 return Err(format!(
                     "unknown flag {other:?} — the flags are --title, --comment, --checkbox, \
-                     --radio, --text, --aligned, --mirror-duplicates, --scrub-colors"
+                     --radio, --stepper, --text, --file-name, --aligned, --mirror-duplicates, \
+                     --scrub-colors"
                 ))
             }
         }
@@ -428,6 +490,7 @@ fn _reject_duplicate_labels(form: &Form) -> Result<(), String> {
             Item::Comment(_) => continue,
             Item::Checkboxes { label, .. }
             | Item::Radio { label, .. }
+            | Item::Stepper { label, .. }
             | Item::Text { label, .. }
             | Item::Grid { label, .. } => label,
         };
@@ -538,7 +601,7 @@ mod tests {
             .contains("\"vim\" is not one of that group's options"));
         assert!(
             e(&when("kind = \"chosen\", label = \"packages\", option = \"zed\""))
-                .contains("no radio group is labelled"),
+                .contains("no radio group or stepper is labelled"),
             "a checkbox group is not a radio"
         );
         assert!(e(&when("kind = \"lever\"")).contains("unknown condition \"lever\""));
@@ -731,5 +794,75 @@ mod tests {
         assert!(e(&["--text"]).contains("needs a value"));
         assert!(e(&["--frobnicate", "x"]).contains("unknown flag"));
         assert!(e(&[]).contains("no items"));
+    }
+
+    /// A stepper and a file-name field, from both doors: a stepper opens on the value named, or
+    /// its first; `accepts = "file-name"` and `--file-name` make the same field.
+    #[test]
+    fn steppers_and_file_names_load_from_both_doors() {
+        let form = Form::from_toml(
+            r#"
+            [[item]]
+            kind = "stepper"
+            label = "Urgency"
+            options = ["1", "2", "3"]
+            chosen = "2"
+            [[item]]
+            kind = "stepper"
+            label = "Sticky"
+            options = ["false", "true"]
+            [[item]]
+            kind = "text"
+            label = "Name"
+            accepts = "file-name"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(form.chosen("Urgency"), Some("2"));
+        assert_eq!(form.chosen("Sticky"), Some("false"), "the first, unless named");
+        assert!(matches!(form.items[2], Item::Text { accepts: Accepts::FileName, .. }));
+        let args = Form::from_args(["--stepper", "Urgency: 1, 2, 3 = 2", "--file-name", "Name = car"])
+            .unwrap();
+        assert_eq!(args.chosen("Urgency"), Some("2"));
+        assert_eq!(args.text_value("Name"), Some("car"));
+        assert!(matches!(args.items[1], Item::Text { accepts: Accepts::FileName, .. }));
+        let plain = Form::from_args(["--text", "Name"]).unwrap();
+        assert!(matches!(plain.items[0], Item::Text { accepts: Accepts::Anything, .. }));
+    }
+
+    /// A stepper's mistakes are refused where they are, as a radio's are; so is an `accepts` that
+    /// isn't one.
+    #[test]
+    fn stepper_and_accepts_mistakes_are_refused() {
+        let e = |text: &str| Form::from_toml(text).unwrap_err();
+        let stepper = "[[item]]\nkind = \"stepper\"\nlabel = \"x\"\n";
+        assert!(e(&format!("{stepper}options = []")).contains("may not be empty"));
+        assert!(e(&format!("{stepper}options = [\"a\"]\nchosen = \"b\"")).contains("not an option"));
+        assert!(e(&format!("{stepper}options = [1, 2]")).contains("strings"));
+        let digits = "[[item]]\nkind = \"text\"\nlabel = \"x\"\naccepts = \"digits\"";
+        assert!(e(digits).contains("`accepts` is"));
+        let twice = format!("{stepper}options = [\"a\"]\n[[item]]\nkind = \"text\"\nlabel = \"x\"");
+        assert!(e(&twice).contains("share the label"));
+        let a = |args: &[&str]| Form::from_args(args.iter().copied()).unwrap_err();
+        assert!(a(&["--stepper", "U: 1, 2 = 1, 2"]).contains("one value"));
+        assert!(a(&["--stepper", "U: 1, 2 = 3"]).contains("not an option"));
+    }
+
+    /// A `chosen` condition names a stepper's value as it names a radio's: checked when the file
+    /// loads, and holding while the stepper stands on it.
+    #[test]
+    fn a_chosen_condition_names_a_stepper_s_value() {
+        let text = |option: &str| {
+            format!(
+                "[[item]]\nkind = \"stepper\"\nlabel = \"Urgency\"\noptions = [\"1\", \"5\"]\n\
+                 [[warning]]\ntext = \"ASAP\"\nwhen = {{ kind = \"chosen\", label = \"Urgency\", option = \"{option}\" }}"
+            )
+        };
+        assert!(Form::from_toml(&text("9")).unwrap_err().contains("not one of that group's options"));
+        let mut form = Form::from_toml(&text("5")).unwrap();
+        assert!(form.active_warnings().is_empty());
+        let Item::Stepper { chosen, .. } = &mut form.items[0] else { panic!() };
+        *chosen = 1;
+        assert_eq!(form.active_warnings(), ["ASAP"]);
     }
 }

@@ -35,6 +35,9 @@ pub(crate) enum Focus {
     Filter { at: usize },
     /// The text field at `item`.
     Text { item: usize },
+    /// The stepper at `item`. Only one with a value to step to has a row: a stepper of a single
+    /// value is drawn, but is no more a stop than a locked option is.
+    Stepper { item: usize },
     /// The final `[ Submit ]` row.
     Submit,
 }
@@ -159,6 +162,10 @@ pub(crate) fn focusables(form: &Form) -> Vec<Focus> {
                 }
             }
             Item::Text { .. } => rows.push(Focus::Text { item: index }),
+            Item::Stepper { options, .. } if options.len() > 1 => {
+                rows.push(Focus::Stepper { item: index });
+            }
+            Item::Stepper { .. } => {}
             // Row-major, so the flat order reads the way the table does — and so stepping one
             // place left or right lands in the neighbouring live column of the same row.
             //
@@ -203,7 +210,9 @@ pub(crate) enum Action {
 /// The whole keyboard contract, in one testable place:
 /// - ↑/↓ move focus over the interactive rows, wrapping; comments are never visited.
 /// - Space toggles a checkbox or picks a radio — except in a text field, where it types.
-/// - Printable keys type into the focused text field; Backspace erases.
+/// - ←/→ step a stepper's value back and on, round from either end; Space steps it on.
+/// - Printable keys type into the focused text field — those its [`crate::Accepts`] takes;
+///   Backspace erases.
 /// - Enter confirms Submit, and elsewhere hops to the next row (fill, Enter, fill, Enter…).
 /// - Ctrl+A ticks every checkbox in the form; when all are already ticked, it unticks them
 ///   all. One key for both directions, because a classic terminal sends the identical byte
@@ -282,6 +291,12 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
             }
             _refocus_fold(form, focus, item, slot, shut);
         }
+        // On a stepper the arrows are what it is for: the value, back or on — round from either
+        // end, so a value is never more than half a list away and a yes/no is one key either way.
+        Key::ArrowLeft | Key::ArrowRight if matches!(rows[*focus], Focus::Stepper { .. }) => {
+            let Focus::Stepper { item } = rows[*focus] else { unreachable!() };
+            _step(form, item, key == Key::ArrowRight);
+        }
         Key::ArrowLeft | Key::ArrowRight => {
             let forward = key == Key::ArrowRight;
             match _along_row(rows, *focus, forward) {
@@ -305,7 +320,9 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
                         None => return Action::Ignored, // loose rows above the first heading
                     }
                 }
-                Focus::Filter { .. } | Focus::Text { .. } | Focus::Submit => return Action::Ignored,
+                Focus::Filter { .. } | Focus::Text { .. } | Focus::Stepper { .. } | Focus::Submit => {
+                    return Action::Ignored
+                }
             };
             let shut = !form.collapsed.remove(&(item, slot));
             if shut {
@@ -344,6 +361,11 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
                 if let Some(now) = focusables(form).iter().position(|row| *row == here) {
                     *focus = now;
                 }
+                return Action::Redraw;
+            }
+            // A stepper has nothing to tick either: space steps it on, as → does.
+            if let Focus::Stepper { item } = rows[*focus] {
+                _step(form, item, true);
                 return Action::Redraw;
             }
             // A fold row has nothing to tick, so space means the only thing it could: flip it.
@@ -419,7 +441,10 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
         }
         Key::Char(typed) => match rows[*focus] {
             Focus::Text { item } => {
-                if let Item::Text { value, .. } = &mut form.items[item] {
+                if let Item::Text { value, accepts, .. } = &mut form.items[item] {
+                    // Refused as typed, and so not repainted: the field never holds what it
+                    // can't take.
+                    let Some(typed) = accepts.typed(value, typed) else { return Action::Ignored };
                     value.push(typed);
                 }
             }
@@ -438,6 +463,18 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
         _ => return Action::Ignored,
     }
     Action::Redraw
+}
+
+/// Step the stepper at `item` to its next value — or, not `on`, its previous — round from either
+/// end.
+fn _step(form: &mut Form, item: usize, on: bool) {
+    if let Item::Stepper { options, chosen, .. } = &mut form.items[item] {
+        let count = options.len().max(1);
+        *chosen = match on {
+            true => (*chosen + 1) % count,
+            false => (*chosen + count - 1) % count,
+        };
+    }
 }
 
 /// Whether a keystroke is ALREADY waiting to be read — asked, not waited on.
@@ -940,6 +977,10 @@ pub(crate) fn compose(
     // Aligned forms interleave comments with options into one table, so a comment gets the
     // same lead-in an option's `[x] ` occupies and the columns hold.
     let comment_indent = if form.aligned { "      " } else { "  " };
+    let field_widths = _field_widths(form);
+    let label_pad = |index: usize, label: &str| {
+        " ".repeat(field_widths[index].saturating_sub(console::measure_text_width(label)))
+    };
     for (index, item) in form.items.iter().enumerate() {
         match item {
             Item::Comment(text) => {
@@ -1043,8 +1084,18 @@ pub(crate) fn compose(
                     lines.extend(_fold_lines(form, index, option, true, rows, focus, &clean));
                 }
             }
-            Item::Text { label, value } => {
-                lines.push(mark(format!("{label}: {value}▏"), Focus::Text { item: index }));
+            Item::Text { label, value, .. } => {
+                let pad = label_pad(index, label);
+                lines.push(mark(format!("{label}:{pad} {value}▏"), Focus::Text { item: index }));
+            }
+            Item::Stepper { label, options, chosen } => {
+                let pad = label_pad(index, label);
+                let value = clean(options.get(*chosen).cloned().unwrap_or_default());
+                lines.push(match options.len() > 1 {
+                    true => mark(format!("{label}:{pad} ◂ {value} ▸"), Focus::Stepper { item: index }),
+                    // Nothing to step to: drawn as what it is, a value that stands.
+                    false => _style(format!("  {label}:{pad}   {value}")).dim().to_string(),
+                });
             }
             Item::Grid { label, columns, rows: grid } => {
                 if !label.is_empty() {
@@ -1055,12 +1106,11 @@ pub(crate) fn compose(
                 // abbreviating either — the heading is the only place a column says which it is,
                 // and `nix` cut to three characters is a different manager from `nix-env`.
                 //
-                // Aligned by hand rather than by `table_formatter`, which is the sibling crate
-                // that exists for exactly this and is what bashrs uses for every other table.
-                // Measured before deciding: it would take this crate from 15 dependencies to 45
-                // — clap, rayon, regex, syn — to replace the six lines below, and `console` is
-                // already here and already counts display width with ANSI and wide glyphs
-                // handled, which is the only hard part.
+                // Aligned by hand rather than by `table_formatter`, a crate that exists for
+                // exactly this. Measured before deciding: it would take this crate from 15
+                // dependencies to 45 — clap, rayon, regex, syn — to replace the six lines below,
+                // and `console` is already here and already counts display width with ANSI and
+                // wide glyphs handled, which is the only hard part.
                 //
                 // The shapes also fit worse than they look. That crate aligns text it splits on
                 // two-space runs; a grid has fixed-width boxes and varying headings, so cells
@@ -1236,11 +1286,15 @@ pub(crate) fn compose(
         }
     }
     // Only the keys this form answers to: a fold key on a form with nothing to fold would be a
-    // promise the form cannot keep.
+    // promise the form cannot keep. ←/→ move only along a grid's row or over a fold.
     let fold = if form.collapsible { " · tab fold/unfold" } else { "" };
+    let grid = form.items.iter().any(|item| matches!(item, Item::Grid { .. }));
+    let moves = if grid || form.collapsible { "↑/↓/←/→ move" } else { "↑/↓ move" };
+    let steps = form.items.iter().any(|item| matches!(item, Item::Stepper { options, .. } if options.len() > 1));
+    let step = if steps { " · ←/→ step ◂ ▸" } else { "" };
     lines.push(
         _style(format!(
-            "↑/↓/←/→ move · space picks · ctrl+a all/none · ctrl+s submit{fold} · enter next/submit · esc cancels"
+            "{moves} · space picks{step} · ctrl+a all/none · ctrl+s submit{fold} · enter next/submit · esc cancels"
         ))
         .dim()
         .to_string(),
@@ -1300,6 +1354,29 @@ pub(crate) fn viewport(frame: &Frame, height: usize, scroll: usize) -> (Vec<Stri
 const MIN_BODY: usize = 3;
 
 /// Each choice's name width as drawn — the raw material [`_aligned_widths`] turns into columns.
+/// The width each one-line field's label pads to — the widest label among the run of one-line
+/// fields (text fields, steppers) it stands in, so their values line up in a column as a list of
+/// settings reads; 0 for every other item. Anything else between two fields ends the run.
+///
+/// A field alone pads to its own width, so a lone text field draws exactly as it always has.
+fn _field_widths(form: &Form) -> Vec<usize> {
+    let width = |item: &Item| match item {
+        Item::Text { label, .. } | Item::Stepper { label, .. } => {
+            Some(console::measure_text_width(label))
+        }
+        _ => None,
+    };
+    let mut widths = vec![0; form.items.len()];
+    let mut start = 0;
+    while start < form.items.len() {
+        let run = form.items[start..].iter().take_while(|item| width(item).is_some()).count();
+        let widest = form.items[start..start + run].iter().filter_map(width).max().unwrap_or(0);
+        widths[start..start + run].fill(widest);
+        start += run.max(1);
+    }
+    widths
+}
+
 fn _name_widths(options: &[crate::Choice], clean: &impl Fn(String) -> String) -> Vec<usize> {
     // A comment row has no box and no column to align: its text is as wide as it is, and
     // counting it would push every note in the section past the end of the longest sentence.
@@ -2393,7 +2470,7 @@ mod tests {
                 "  [ ] apt",
                 "",
                 "  [ Submit ]",
-                "↑/↓/←/→ move · space picks · ctrl+a all/none · ctrl+s submit · enter next/submit · esc cancels",
+                "↑/↓ move · space picks · ctrl+a all/none · ctrl+s submit · enter next/submit · esc cancels",
             ],
             "{flat:#?}"
         );
@@ -4715,5 +4792,89 @@ mod tests {
         let flat = Form::new().checkboxes("", &["a", "bbb", "cc"]);
         assert_eq!(_aligned_widths(&flat, 0, &[1, 3, 2]), [3, 3, 3], "no headings: one run");
         assert!(_aligned_widths(&flat, 0, &[]).is_empty());
+    }
+
+    // ——— steppers, and what a text field takes ———————————————————————————
+
+    /// A stepper is one stop; ←/→ step its value back and on, round from either end, Space steps
+    /// it on — and none of it moves the cursor. Letters and Tab mean nothing to it.
+    #[test]
+    fn a_stepper_steps_round_from_either_end() {
+        let mut form = Form::new().stepper("Urgency", &["1", "2", "3"], "3");
+        let rows = focusables(&form);
+        assert_eq!(rows, [Focus::Stepper { item: 0 }, Focus::Submit]);
+        let mut focus = 0;
+        let mut press = |form: &mut Form, key| apply(form, &rows, &mut focus, key);
+        press(&mut form, Key::ArrowRight);
+        assert_eq!(form.chosen("Urgency"), Some("1"), "on from the last: round to the first");
+        press(&mut form, Key::ArrowLeft);
+        assert_eq!(form.chosen("Urgency"), Some("3"), "and back round");
+        press(&mut form, Key::ArrowLeft);
+        press(&mut form, Key::Char(' '));
+        assert_eq!(form.chosen("Urgency"), Some("3"), "space steps on");
+        assert_eq!(press(&mut form, Key::Char('x')), Action::Ignored);
+        assert_eq!(press(&mut form, Key::Tab), Action::Ignored);
+        assert_eq!(form.chosen("Urgency"), Some("3"));
+        assert_eq!(focus, 0, "stepping never moves the cursor");
+    }
+
+    /// A stepper drawn: its value between the arrows. One with a single value has nothing to step
+    /// to: drawn as the value it is, dim, and never a stop — as a locked option isn't.
+    #[test]
+    fn a_stepper_draws_its_value_and_one_value_is_no_stop() {
+        let form = Form::new().stepper("Sticky", &["false", "true"], "true");
+        assert!(drawn(&form).contains(&"  Sticky: ◂ true ▸".to_string()), "{:?}", drawn(&form));
+        let fixed = Form::new().stepper("Mode", &["only"], "only").text("Name", "");
+        assert_eq!(focusables(&fixed), [Focus::Text { item: 1 }, Focus::Submit]);
+        assert!(drawn(&fixed).iter().any(|line| line.trim() == "Mode:   only"), "{:?}", drawn(&fixed));
+    }
+
+    /// One-line fields standing together line their values up under the widest label, as a list
+    /// of settings reads; anything between them starts a new run, and a field alone draws as it
+    /// always has.
+    #[test]
+    fn one_line_fields_together_line_their_values_up() {
+        let form = Form::new()
+            .file_name("Name", "car")
+            .stepper("Recurring", &["false", "true"], "true")
+            .stepper("Urgency", &["1", "2", "3"], "3")
+            .comment("apart")
+            .text("Note", "x");
+        let lines = drawn(&form);
+        for line in ["Name:      car▏", "Recurring: ◂ true ▸", "Urgency:   ◂ 3 ▸", "Note: x▏"] {
+            assert!(lines.iter().any(|drawn| drawn.trim() == line), "{line}: {lines:?}");
+        }
+    }
+
+    /// A file-name field takes only what a file's name can be: a space types as `-`, nothing may
+    /// lead with `-` or `.`, and anything else is refused as it is typed — not repainted, never held.
+    #[test]
+    fn a_file_name_field_takes_only_what_a_file_name_can_be() {
+        let mut form = Form::new().file_name("Name", "");
+        let rows = focusables(&form);
+        let mut focus = 0;
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char(' ')), Action::Ignored, "a - first");
+        for typed in "-.My car/tax!.toml é".chars() {
+            apply(&mut form, &rows, &mut focus, Key::Char(typed));
+        }
+        assert_eq!(form.text_value("Name"), Some("My-cartax.toml-é"));
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char('/')), Action::Ignored);
+        apply(&mut form, &rows, &mut focus, Key::Backspace);
+        assert_eq!(form.text_value("Name"), Some("My-cartax.toml-"), "erasing is as ever");
+    }
+
+    /// The key hints tell stepping only on a form with a stepper to step — and ←/→ as moves only
+    /// where they move: along a grid's row, or over a fold.
+    #[test]
+    fn the_hints_tell_only_what_the_arrows_do_here() {
+        let hints = |form: &Form| drawn(form).last().cloned().unwrap_or_default();
+        let stepper = hints(&Form::new().stepper("S", &["a", "b"], "a"));
+        assert!(stepper.starts_with("↑/↓ move · space picks · ←/→ step ◂ ▸ ·"), "{stepper}");
+        assert!(!hints(&Form::new().stepper("S", &["a"], "a")).contains("step"));
+        assert!(!hints(&form()).contains("step"));
+        assert!(hints(&form()).starts_with("↑/↓ move ·"));
+        assert!(hints(&form().collapsible()).starts_with("↑/↓/←/→ move ·"));
+        let grid = Form::new().grid("G", &["a"], vec![GridRow::named("r").cells(vec![GridCell::open(None)])]);
+        assert!(hints(&grid).starts_with("↑/↓/←/→ move ·"));
     }
 }

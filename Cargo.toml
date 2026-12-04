@@ -1,5 +1,5 @@
-# A library first (bashrs will import it once extracted to its own repo), with a small binary
-# so the same forms run standalone: `terminal_choice --file form.toml` or field flags.
+# A library first, with a small binary so the same forms run standalone:
+# `terminal_choice --file form.toml` or field flags.
 [package]
 name = "terminal_choice"
 version = "0.1.0"
@@ -8,8 +8,8 @@ description = "Interactive terminal forms — checkboxes, radios, text fields, f
 license = "GPL-3.0-only"
 
 [dependencies]
-# The whole TUI: raw key reads, styling, line clearing. Small, and the same crate the parent
-# project already trusts (versions kept in step with it).
+# The whole TUI, and small: raw key reads, styling, line clearing — and display widths that skip
+# ANSI codes and count wide glyphs, the one hard part of lining a form up.
 console = "0.16"
 # The form-definition and answers format.
 toml = "1.1"

@@ -1,6 +1,6 @@
 # terminal_choice
 
-Interactive terminal forms: checkboxes, radio buttons, text fields, and fixed comments — filled
+Interactive terminal forms: checkboxes, radio buttons, steppers, text fields, and fixed comments — filled
 with arrow keys and Space, returned as answers. A library first; the bundled `terminal_choice` binary runs
 the same forms standalone.
 
@@ -14,11 +14,13 @@ let mut form = terminal_choice::Form::new()
     .comment("Comments are display-only: the cursor skips them.")
     .checkboxes("Toppings", &["olives", "onion", "feta"])
     .radio("Size", &["S", "M", "L"])
+    .stepper("Slices", &["4", "6", "8"], "6")
     .text("Name", "");
 match terminal_choice::run(&mut form)? {
     terminal_choice::Outcome::Submitted => {
         let toppings = form.checked("Toppings");   // Vec<&str>
         let size = form.chosen("Size");            // Option<&str>
+        let slices = form.chosen("Slices");        // Option<&str>, always Some
         let name = form.text_value("Name");        // Option<&str>
     }
     terminal_choice::Outcome::Cancelled => { /* esc — treat the form's state as noise */ }
@@ -47,6 +49,12 @@ options = ["S", "M", "L"]
 chosen = "M"                 # optional
 
 [[item]]
+kind = "stepper"
+label = "Slices"
+options = ["4", "6", "8"]
+chosen = "6"                 # optional: the first otherwise
+
+[[item]]
 kind = "text"
 label = "Name"
 value = "optional prefill"
@@ -59,8 +67,22 @@ terminal_choice --title "Pizza order" \
        --comment "Display-only." \
        --checkbox "Toppings: olives, onion, feta = onion" \
        --radio    "Size: S, M, L = M" \
+       --stepper  "Slices: 4, 6, 8 = 6" \
        --text     "Name"
 ```
+
+A **stepper** asks what a radio asks, on one line: for a setting whose values are few and known —
+yes or no, a number in a range, a word of a scale — it shows only the value it holds, `◂ 6 ▸`, and
+steps through the others in place. It answers as a radio does, and always holds a value.
+
+A text field takes anything typed, unless it is a **file-name** field — `.file_name("Save as",
+"order")`, `accepts = "file-name"`, or `--file-name "Save as = order"` — which takes only what a
+file's name can be, and a shell's word unquoted: letters, digits, `-`, `_` and `.`, never `-` or
+`.` first. A space types as `-`; any other key is refused as it is pressed, so the answer needs no
+checking afterwards.
+
+One-line fields that stand together — text fields and steppers — line their values up under the
+widest label, as a list of settings reads.
 
 ## The binary's contract
 
@@ -70,6 +92,7 @@ so `terminal_choice … > answers.toml` composes:
 ```toml
 Name = "Ada"
 Size = "L"
+Slices = "6"
 Toppings = ["olives", "feta"]
 ```
 
@@ -79,8 +102,8 @@ it, it is never an answer, and it folds away with its section, so it can say som
 section's options that a reader who folded that section will not see. (A form-level `.comment`
 sits between groups and is always visible.)
 
-Text fields and checkbox groups always appear (an empty array means "asked, none apply"); a radio
-nobody picked is omitted. Exit codes: `0` submitted, `1` cancelled (nothing printed), `2` the
+Text fields, steppers and checkbox groups always appear (an empty array means "asked, none
+apply"); a radio nobody picked is omitted. Exit codes: `0` submitted, `1` cancelled (nothing printed), `2` the
 form, file, or terminal was unusable.
 
 ## The menu
@@ -110,7 +133,8 @@ the row and `↑`/`↓` between rows, keeping the column. A section's title is a
 open: `→`, `Space` or `Tab` open a shut one and the cursor lands on its first entry (or stays on
 the title if nothing inside can be selected); `←` folds an open one. The `^` closing line is drawn
 but skipped. `Space` toggles a checkbox or picks a radio; in a text field it types, like any other
-character. `Ctrl+A` ticks every checkbox, or clears them all when they already are. `Ctrl+S`
+character. On a stepper `←`/`→` step its value back and on, round from either end, and `Space`
+steps it on; a stepper with a single value is drawn but never visited. `Ctrl+A` ticks every checkbox, or clears them all when they already are. `Ctrl+S`
 submits from wherever the cursor is — and does nothing while an objection stands, exactly like
 `Enter` on the dimmed button. `Tab` folds the section the cursor is in, landing on its `>`, on
 forms that fold; it is not listed on ones that do not. `Enter` confirms on `[ Submit ]` and
@@ -126,7 +150,9 @@ red `[ ]` is a fact the user cleared — a removal, meant. Ticking a fact back b
 
 ## Design notes
 
-Two dependencies: `console` (raw keys, styling, line clearing) and `toml`. Rendering and key
+Four dependencies: `console` (keys, styling, line clearing), `toml` (definitions and answers),
+`toml_edit` (where a definition file's comments sat, which `toml` drops), and `libc` (raw mode for
+the whole run, and one blocking `poll`, so an idle form costs no CPU). Rendering and key
 handling are pure functions (`ui::compose`, `ui::apply`), tested without a terminal; `run` is the
 small loop that connects them to one. Duplicate labels are rejected at definition time — answers
 are keyed by label, and two fields sharing one would silently shadow each other.

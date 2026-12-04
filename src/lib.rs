@@ -1,8 +1,8 @@
 //! Interactive terminal forms: put a form on the terminal, hand back what the user chose.
 //!
 //! A form is a sequence of [`Item`]s — checkbox groups (choose many), radio groups (choose one),
-//! free-text fields, and comments, which are display-only: the cursor skips them and nothing can
-//! change them. Within a choice group, options may carry sub-titles of their own, and may be
+//! steppers (one value of a list, stepped through in place), text fields, and comments, which are
+//! display-only: the cursor skips them and nothing can change them. Within a choice group, options may carry sub-titles of their own, and may be
 //! fixed — shown and counted, but not the user's to change. Build one in code (the builder methods on [`Form`]), from CLI-style args
 //! ([`Form::from_args`]), or from a TOML file ([`Form::from_toml`]); then [`run`] it, and read
 //! the answers back through the accessors or as one TOML document ([`Form::answers_toml`]).
@@ -53,8 +53,18 @@ pub enum Item {
     /// fact about the GROUP and per-option flags could contradict it. [`Choice::checked`] is
     /// therefore ignored here.
     Radio { label: String, chosen: Option<usize>, options: Vec<Choice> },
-    /// Free text, editable in place.
-    Text { label: String, value: String },
+    /// Text, editable in place — anything typed, or only what `accepts` takes (see [`Accepts`]).
+    Text { label: String, value: String, accepts: Accepts },
+    /// One value of `options`, shown in place — `◂ value ▸` — and stepped through with ←/→: for a
+    /// setting whose values are few and known, a yes or no, a number in a range, a word of a scale.
+    ///
+    /// It answers what a [`Item::Radio`] answers, one of its options — read back the same way
+    /// ([`Form::chosen`]), and named the same way by a `chosen` [`Condition`]. What differs is the
+    /// shape, and only the shape: a radio lists every option on a row of its own, a stepper shows
+    /// the one chosen. A radio's options are rows, so they fold, carry sub-titles and fall under
+    /// rules; a stepper's are values, so it has none of that, which is why it is an item of its own
+    /// rather than a way of drawing a radio. It always holds a value: `chosen` indexes `options`.
+    Stepper { label: String, options: Vec<String>, chosen: usize },
     /// A table of checkboxes: one row per thing, one column per way of having it.
     ///
     /// For the choice that is not "which of these" but "which of these, HOW" — a thing to obtain
@@ -68,6 +78,45 @@ pub enum Item {
         columns: Vec<String>,
         rows: Vec<GridRow>,
     },
+}
+
+/// What a text field takes as it is typed. A character it doesn't take is refused as the key is
+/// pressed, so the field never holds what it can't take — no answer to check afterwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Accepts {
+    /// Anything typed.
+    #[default]
+    Anything,
+    /// What a file's name can be, and a shell's word can be unquoted: letters and digits, `-`, `_`
+    /// and `.` — never `-` first, which reads as an option, nor `.`, which hides the file. A space
+    /// types as `-`; anything else is refused.
+    FileName,
+}
+
+impl Accepts {
+    /// What typing `typed` at the end of `before` adds to it: `typed`, what it types as, or —
+    /// refused — nothing.
+    ///
+    /// ```
+    /// # use terminal_choice::Accepts;
+    /// assert_eq!(Accepts::FileName.typed("car", ' '), Some('-'));
+    /// assert_eq!(Accepts::FileName.typed("car", '/'), None);
+    /// assert_eq!(Accepts::FileName.typed("", '.'), None, "no hidden file");
+    /// assert_eq!(Accepts::Anything.typed("", '/'), Some('/'));
+    /// ```
+    #[must_use]
+    pub fn typed(self, before: &str, typed: char) -> Option<char> {
+        match self {
+            Self::Anything => Some(typed),
+            Self::FileName => {
+                let typed = if typed == ' ' { '-' } else { typed };
+                let fits = typed.is_alphanumeric() || matches!(typed, '-' | '_' | '.');
+                let leads = before.is_empty() && matches!(typed, '-' | '.');
+                (fits && !leads).then_some(typed)
+            }
+        }
+    }
 }
 
 /// One box of the filter block: which entries it governs, and the words on it.
@@ -686,7 +735,27 @@ impl Form {
 
     /// A free-text field, optionally pre-filled.
     pub fn text(mut self, label: impl Into<String>, prefill: impl Into<String>) -> Self {
-        self.items.push(Item::Text { label: label.into(), value: prefill.into() });
+        let (label, value) = (label.into(), prefill.into());
+        self.items.push(Item::Text { label, value, accepts: Accepts::Anything });
+        self
+    }
+
+    /// A text field taking only what a file's name can be — see [`Accepts::FileName`] —
+    /// optionally pre-filled.
+    pub fn file_name(mut self, label: impl Into<String>, prefill: impl Into<String>) -> Self {
+        let (label, value) = (label.into(), prefill.into());
+        self.items.push(Item::Text { label, value, accepts: Accepts::FileName });
+        self
+    }
+
+    /// A stepper — see [`Item::Stepper`] — opening on `chosen`, or on the first option when
+    /// `chosen` isn't one of them.
+    pub fn stepper(mut self, label: impl Into<String>, options: &[&str], chosen: &str) -> Self {
+        self.items.push(Item::Stepper {
+            label: label.into(),
+            options: options.iter().map(|option| (*option).to_string()).collect(),
+            chosen: options.iter().position(|option| *option == chosen).unwrap_or(0),
+        });
         self
     }
 
@@ -1303,11 +1372,15 @@ impl Form {
             .collect()
     }
 
-    /// The chosen option of the radio group called `label`, if one was picked.
+    /// The chosen option of the radio group or stepper called `label` — for a radio, if one was
+    /// picked; a stepper always has one.
     pub fn chosen(&self, label: &str) -> Option<&str> {
         self.items.iter().find_map(|item| match item {
             Item::Radio { label: l, options, chosen, .. } if l == label => {
                 chosen.and_then(|index| options.get(index)).map(|o| o.name.as_str())
+            }
+            Item::Stepper { label: l, options, chosen } if l == label => {
+                options.get(*chosen).map(String::as_str)
             }
             _ => None,
         })
@@ -1316,21 +1389,24 @@ impl Form {
     /// The current value of the text field called `label`.
     pub fn text_value(&self, label: &str) -> Option<&str> {
         self.items.iter().find_map(|item| match item {
-            Item::Text { label: l, value } if l == label => Some(value.as_str()),
+            Item::Text { label: l, value, .. } if l == label => Some(value.as_str()),
             _ => None,
         })
     }
 
-    /// Every answer as one TOML document, labels as keys: text fields as strings, radios as
-    /// strings (omitted while unchosen), checkbox groups as arrays (present even when empty —
-    /// "asked, none apply" is an answer). Comments contribute nothing, and neither does any
+    /// Every answer as one TOML document, labels as keys: text fields and steppers as strings,
+    /// radios as strings (omitted while unchosen), checkbox groups as arrays (present even when
+    /// empty — "asked, none apply" is an answer). Comments contribute nothing, and neither does any
     /// item with an EMPTY label: an anonymous group is for embedding (its owner reads `items`
     /// directly), and "" as a key would collide the moment there were two.
     pub fn answers_toml(&self) -> String {
         let mut table = toml::value::Table::new();
         for item in &self.items {
             if matches!(item,
-                Item::Checkboxes { label, .. } | Item::Radio { label, .. } | Item::Text { label, .. }
+                Item::Checkboxes { label, .. }
+                | Item::Radio { label, .. }
+                | Item::Text { label, .. }
+                | Item::Stepper { label, .. }
                     if label.is_empty())
             {
                 continue;
@@ -1350,8 +1426,13 @@ impl Form {
                         table.insert(label.clone(), toml::Value::String(option.name.clone()));
                     }
                 }
-                Item::Text { label, value } => {
+                Item::Text { label, value, .. } => {
                     table.insert(label.clone(), toml::Value::String(value.clone()));
+                }
+                Item::Stepper { label, options, chosen } => {
+                    if let Some(value) = options.get(*chosen) {
+                        table.insert(label.clone(), toml::Value::String(value.clone()));
+                    }
                 }
                 // A grid answers in two dimensions, so it answers as a table of them: each row
                 // that has anything ticked maps to the columns it ticked. A row with none is
@@ -1522,6 +1603,8 @@ mod tests {
         assert!(answers.contains(r#"Name = "Ada""#), "{answers}");
         assert!(!answers.contains("Size"), "an unchosen radio is omitted: {answers}");
         assert!(!answers.contains("Pick what"), "comments are not answers: {answers}");
+        let stepped = Form::new().stepper("Urgency", &["1", "2"], "2").stepper("", &["x"], "x");
+        assert_eq!(stepped.answers_toml(), "Urgency = \"2\"\n", "a stepper answers its value");
         // The document must parse back — labels with spaces and quotes included.
         let form2 = Form::new().text("Full name", "O'Brien \"Bob\"");
         let parsed: toml::Value = toml::from_str(&form2.answers_toml()).expect("valid TOML out");
