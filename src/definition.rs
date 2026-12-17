@@ -568,23 +568,30 @@ fn _names(text: &str) -> Vec<String> {
 }
 
 /// Answers are keyed by label, so two fields sharing one would silently shadow each other in the
-/// output — refused at definition time, where the fix is obvious.
+/// output — refused at definition time, where the fix is obvious. So is a label spelled as the
+/// place an unlabelled item answers under (`#2`), which would shadow that item's answer the same
+/// way: see [`Form::answer_keys`].
 fn _reject_duplicate_labels(form: &Form) -> Result<(), String> {
-    let mut seen = std::collections::BTreeSet::new();
-    for item in &form.items {
-        let label = match item {
-            Item::Comment(_) => continue,
-            Item::Checkboxes { label, .. }
-            | Item::Radio { label, .. }
-            | Item::Stepper { label, .. }
-            | Item::Text { label, .. }
-            | Item::Grid { label, .. }
-            | Item::Rows { label, .. } => label,
-        };
+    // Each key so far, and whether a label gave it: two labels alike are one mistake, and a label
+    // that is an unlabelled item's place is another.
+    let mut seen = std::collections::BTreeMap::new();
+    for (item, key) in form.answer_keys() {
         // An empty label is deliberate anonymity (an embedded group whose owner reads `items`
-        // directly), so several may coexist — they never become answer keys.
-        if !label.is_empty() && !seen.insert(label.clone()) {
-            return Err(format!("two items share the label {label:?} — answers are keyed by label"));
+        // directly), so several may coexist — each answers under its own place, never under "".
+        let labelled = item.label().is_some_and(|label| !label.is_empty());
+        match seen.insert(key.clone(), labelled) {
+            None => {}
+            Some(true) if labelled => {
+                return Err(format!(
+                    "two items share the label {key:?} — answers are keyed by label"
+                ));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "the label {key:?} is also an unlabelled item's place among the questions — \
+                     the key its answer goes under"
+                ));
+            }
         }
     }
     Ok(())
@@ -839,10 +846,10 @@ mod tests {
             .contains("boolean"));
     }
 
-    /// Anonymous (empty-label) groups exist for embedding: several may coexist, and none of
-    /// them becomes an answer key.
+    /// Anonymous (empty-label) groups exist for embedding: several may coexist, and each answers
+    /// under its place among the questions — the comment between them takes none.
     #[test]
-    fn anonymous_groups_may_repeat_and_stay_out_of_the_answers() {
+    fn anonymous_groups_may_repeat_and_answer_under_their_places() {
         let mut form = Form::new()
             .checkboxes("", &["one"])
             .comment("between")
@@ -852,9 +859,66 @@ mod tests {
         if let crate::Item::Checkboxes { options, .. } = &mut form.items[0] {
             options[0].checked = true;
         }
-        let answers = form.answers_toml();
-        assert!(answers.contains("Name"), "{answers}");
-        assert!(!answers.contains("one"), "anonymous answers are the owner's to read: {answers}");
+        let answers: toml::Table = toml::from_str(&form.answers_toml()).expect("valid TOML out");
+        let expected: toml::Table = toml::from_str(
+            r##"
+            "#1" = ["one"]
+            "#2" = []
+            Name = "Ada"
+            "##,
+        )
+        .unwrap();
+        assert_eq!(answers, expected);
+    }
+
+    /// A `# note` above an item reaches the screen as a comment, and like every comment takes no
+    /// place among the questions: noting a file moves no unlabelled item's key.
+    #[test]
+    fn a_note_in_a_file_moves_no_unlabelled_item_s_key() {
+        let file = |note: &str| {
+            format!(
+                "[[item]]\nkind = \"comment\"\ntext = \"Shipping\"\n\n[[item]]\nkind = \"text\"\n\
+                 label = \"\"\nvalue = \"Main St 1\"\n\n{note}[[item]]\nkind = \"radio\"\n\
+                 label = \"\"\noptions = [\"fast\", \"slow\"]\nchosen = \"fast\"\n"
+            )
+        };
+        let noted = Form::from_toml(&file("# pick one\n")).expect("loads");
+        assert!(
+            matches!(&noted.items[2], crate::Item::Comment(said) if said.contains("pick one")),
+            "the note is on the screen: {:?}",
+            noted.items
+        );
+        let answers = |note: &str| -> toml::Table {
+            toml::from_str(&Form::from_toml(&file(note)).expect("loads").answers_toml()).unwrap()
+        };
+        let expected: toml::Table = toml::from_str(
+            r##"
+            "#1" = "Main St 1"
+            "#2" = "fast"
+            "##,
+        )
+        .unwrap();
+        assert_eq!(answers(""), expected);
+        assert_eq!(answers("# pick one\n"), expected, "and not in the count");
+    }
+
+    /// A label spelled as an unlabelled item's place would shadow that item's answer, as two labels
+    /// alike shadow each other, and is refused the same way, by either door. A place that no
+    /// unlabelled item holds is free to be a label.
+    #[test]
+    fn a_label_spelled_as_an_unlabelled_item_s_place_is_refused() {
+        let file = |third: &str| {
+            format!(
+                "[[item]]\nkind = \"text\"\nlabel = \"\"\n\
+                 [[item]]\nkind = \"text\"\nlabel = \"x\"\n\
+                 [[item]]\nkind = \"text\"\nlabel = \"{third}\""
+            )
+        };
+        let refused = Form::from_toml(&file("#1")).unwrap_err();
+        assert!(refused.contains("\"#1\" is also an unlabelled item's place"), "{refused}");
+        assert!(Form::from_toml(&file("#2")).is_ok(), "the second question has a label of its own");
+        let refused = Form::from_args(["--text", "= a", "--text", "#1"]).unwrap_err();
+        assert!(refused.contains("\"#1\" is also an unlabelled item's place"), "{refused}");
     }
 
     #[test]

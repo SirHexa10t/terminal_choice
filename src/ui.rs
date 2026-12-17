@@ -14,15 +14,15 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// A key that cancels only when pressed twice in a row.
+/// A key that cancels a form only when pressed twice in a row.
 ///
-/// Once is too easy to press by mistake. Ctrl+C is a terminal user's reflex for "stop", and Esc is
-/// also how a search is left, so one press too many would throw away every answer given. The
-/// first press puts a line under the form saying what a second would do. Any other key, or two
-/// seconds without one, takes it back.
+/// Once is too easy to press by mistake. Ctrl+C is a terminal user's reflex for "stop", and Esc a
+/// reflex for leaving whatever is open — a search, a field — so one press too many would throw
+/// away every answer given. The first press puts a line under the form saying what a second would
+/// do. Any other key, or two seconds without one, takes it back.
 ///
-/// Ctrl+C is one everywhere, Esc only on a [`Form::searchable`] form. Elsewhere Esc means nothing
-/// else, and one press cancels.
+/// A [`crate::Menu`] asks twice for Ctrl+C alone: a menu is one question, and an Esc there throws
+/// away no answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelKey {
     CtrlC,
@@ -30,12 +30,6 @@ pub enum CancelKey {
 }
 
 impl CancelKey {
-    /// Whether one press cancels `form`, no second asked for: Esc's, on a form that is not
-    /// searchable — Esc means nothing else there.
-    pub(crate) fn once_cancels(self, form: &Form) -> bool {
-        self == Self::Esc && !form.searchable
-    }
-
     /// The line drawn in place of the keys line while this key waits for its second press.
     pub(crate) const fn again(self) -> &'static str {
         match self {
@@ -289,15 +283,15 @@ pub(crate) enum Action {
 ///   closing line is drawn and skipped — with Tab folding from inside, a stop there had no job.
 ///   Tab does nothing outside a section, or in a form that does not fold. It used to be another
 ///   ↓; a grid already walks rows with ↓, and folding needed a key that works from INSIDE a block.
-/// - Esc cancels, and so does Ctrl+C pressed twice in a row — Esc too, on a searchable form: see
-///   [`CancelKey`]. The first press is kept in [`Form::cancelling`] until the next key, whatever
-///   it is: the same key again cancels, and any other does what it does and takes it back.
+/// - Esc or Ctrl+C, pressed twice in a row, cancels — see [`CancelKey`]; on the search line Esc
+///   shuts the search instead. The first press is kept in [`Form::cancelling`] until the next key,
+///   whatever it is: the same key again cancels, and any other does what it does and takes it back.
 pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key) -> Action {
     // Before any row's own keys, so no field can swallow one — and taken back by every key, so a
     // second press counts only straight after the first.
     let armed = form.cancelling.take();
     match _cancel_key(rows[*focus], &key) {
-        Some(pressed) if armed == Some(pressed) || pressed.once_cancels(form) => Action::Cancel,
+        Some(pressed) if armed == Some(pressed) => Action::Cancel,
         Some(pressed) => {
             form.cancelling = Some(pressed);
             Action::Redraw
@@ -1566,7 +1560,7 @@ pub(crate) fn compose(
             }
             Item::Text { label, value, accepts } => {
                 let name = _field_name(label, accepts);
-                let pad = label_pad(index, &name);
+                let lead = _field_lead(&name, &label_pad(index, &name));
                 // The caret where it stands while the cursor is on the field, and otherwise at the
                 // end, where it always used to be drawn — and where typing would add.
                 let here = Focus::Text { item: index };
@@ -1587,15 +1581,15 @@ pub(crate) fn compose(
                     Some(_) => _style(format!("{before}▏{after}")).red().to_string(),
                     None => format!("{before}▏{after}"),
                 };
-                lines.push(mark(format!("{name}:{pad} {typed}"), here));
+                lines.push(mark(format!("{lead}{typed}"), here));
             }
             Item::Stepper { label, options, chosen } => {
-                let pad = label_pad(index, label);
+                let lead = _field_lead(label, &label_pad(index, label));
                 let value = clean(options.get(*chosen).cloned().unwrap_or_default());
                 lines.push(match options.len() > 1 {
-                    true => mark(format!("{label}:{pad} ◂ {value} ▸"), Focus::Stepper { item: index }),
+                    true => mark(format!("{lead}◂ {value} ▸"), Focus::Stepper { item: index }),
                     // Nothing to step to: drawn as what it is, a value that stands.
-                    false => _style(format!("  {label}:{pad}   {value}")).dim().to_string(),
+                    false => _style(format!("  {lead}  {value}")).dim().to_string(),
                 });
             }
             Item::Rows { label, rows: written } => {
@@ -1903,6 +1897,16 @@ fn _field_name(label: &str, accepts: &crate::Accepts) -> String {
         crate::Accepts::Date { format } if label.is_empty() => format!("({format})"),
         crate::Accepts::Date { format } => format!("{label} ({format})"),
         _ => label.to_string(),
+    }
+}
+
+/// What a one-line field's line opens with: its name, a colon, and the padding that lines its value
+/// up with its neighbours' — or nothing, for a field with no name, which stands flush, as a group
+/// or a rows item without a label does.
+fn _field_lead(name: &str, pad: &str) -> String {
+    match name {
+        "" => String::new(),
+        name => format!("{name}:{pad} "),
     }
 }
 
@@ -4608,6 +4612,18 @@ mod tests {
         assert_eq!(drawn(&form)[..2], ["  Due (DD/MM/YY): ▏", "  Name:           ▏"]);
     }
 
+    /// A field without a label stands flush, as a group or a rows item without one does: no colon
+    /// where a name would be, and no padding to a neighbour's. A date's still says its format.
+    #[test]
+    fn a_field_without_a_label_stands_flush() {
+        let form = Form::new()
+            .text("", "Main St 1")
+            .stepper("", &["S", "M"], "M")
+            .stepper("", &["only"], "only")
+            .date("", "", "DD/MM/YY");
+        assert_eq!(drawn(&form)[..4], ["  Main St 1▏", "  ◂ M ▸", "    only", "  (DD/MM/YY): ▏"]);
+    }
+
     /// A secret is drawn as one `•` per character, the caret among them where it stands, and
     /// answers the text itself. Its words are not drawn, so Ctrl+←/→ do not stop at them — they go
     /// to the ends, where in a plain field they would stop at `cd`.
@@ -5163,6 +5179,7 @@ mod tests {
         let mut form = form();
         let rows = focusables(&form);
         let mut focus = 0;
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Redraw, "asks first");
         assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Cancel);
         focus = rows.len() - 1;
         assert_eq!(apply(&mut form, &rows, &mut focus, Key::Enter), Action::Submit);
@@ -6128,8 +6145,8 @@ mod tests {
     }
 
     /// Esc on the search line takes the search back and leaves the form open — it is the one row
-    /// where Esc does not cancel. Anywhere else it cancels, search or no search: pressed twice,
-    /// since on a searchable form one Esc too many is an easy slip.
+    /// where Esc does not cancel. Anywhere else it cancels, search or no search: pressed twice, as
+    /// on every form.
     #[test]
     fn esc_on_the_search_line_shuts_it_and_the_form_stays() {
         let mut form = sectioned().searchable();
@@ -6183,23 +6200,20 @@ mod tests {
         assert_eq!(apply(&mut form, &rows, &mut focus, Key::CtrlC), Action::Redraw, "a first press");
     }
 
-    /// On a searchable form Esc asks for a second press, as Ctrl+C does, and each key counts only
-    /// its own: Esc after Ctrl+C is a first press. Where there is no search for Esc to leave, one
-    /// press cancels.
+    /// Esc asks for a second press as Ctrl+C does, on every form, searchable or not — and each key
+    /// counts only its own: Esc after Ctrl+C is a first press.
     #[test]
-    fn esc_asks_twice_only_on_a_searchable_form() {
-        let mut form = sectioned().searchable();
-        let rows = focusables(&form);
-        let mut focus = 0;
-        apply(&mut form, &rows, &mut focus, Key::CtrlC);
-        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Redraw);
-        assert_eq!(form.cancelling, Some(CancelKey::Esc));
-        assert_eq!(drawn_on(&form, focus).last().map(String::as_str), Some("press esc again to cancel"));
-        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Cancel);
-
-        let mut form = sectioned();
-        let rows = focusables(&form);
-        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Cancel);
+    fn esc_cancels_only_when_pressed_twice_in_a_row() {
+        for mut form in [sectioned(), sectioned().searchable()] {
+            let rows = focusables(&form);
+            let mut focus = 0;
+            apply(&mut form, &rows, &mut focus, Key::CtrlC);
+            assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Redraw);
+            assert_eq!(form.cancelling, Some(CancelKey::Esc));
+            let keys = drawn_on(&form, focus);
+            assert_eq!(keys.last().map(String::as_str), Some("press esc again to cancel"));
+            assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Cancel);
+        }
     }
 
     /// A search line left blank shuts behind the cursor — it has nothing to stay open for — and the

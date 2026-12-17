@@ -92,6 +92,22 @@ pub enum Item {
     Rows { label: String, rows: Vec<String> },
 }
 
+impl Item {
+    /// What the item is called — "" when nothing — or `None` for a comment, the one item that is
+    /// no question and so takes no answer.
+    pub(crate) fn label(&self) -> Option<&str> {
+        match self {
+            Item::Comment(_) => None,
+            Item::Checkboxes { label, .. }
+            | Item::Radio { label, .. }
+            | Item::Text { label, .. }
+            | Item::Stepper { label, .. }
+            | Item::Grid { label, .. }
+            | Item::Rows { label, .. } => Some(label),
+        }
+    }
+}
+
 /// What a text field takes as it is typed. A character it doesn't take is refused as the key is
 /// pressed, so the field never holds what it can't take — no answer to check afterwards.
 ///
@@ -1501,7 +1517,7 @@ impl Form {
     ///
     /// [[item]]
     /// kind = "checkboxes"
-    /// label = "Toppings"
+    /// label = "Toppings"           # or "" for none — see `Form::answers_toml`
     /// options = ["olives", "onion"]
     /// checked = ["onion"]          # optional pre-selection
     ///
@@ -1712,57 +1728,64 @@ impl Form {
         rows.map_or_else(Vec::new, |rows| _written(rows).collect())
     }
 
+    /// Each question — every item but a comment — with the key its answer goes under: its label,
+    /// or, for one without, its place among the questions, `#1` for the first. A comment takes no
+    /// place, so none added anywhere moves a key: not a [`Form::comment`], and not a definition
+    /// file's `# note`, which arrives as one.
+    pub(crate) fn answer_keys(&self) -> impl Iterator<Item = (&Item, String)> {
+        self.items
+            .iter()
+            .filter_map(|item| item.label().map(|label| (item, label)))
+            .enumerate()
+            .map(|(at, (item, label))| match label {
+                "" => (item, format!("#{}", at + 1)),
+                label => (item, label.to_string()),
+            })
+    }
+
     /// Every answer as one TOML document, labels as keys: text fields and steppers as strings,
     /// radios as strings (omitted while unchosen), checkbox groups as arrays (present even when
-    /// empty — "asked, none apply" is an answer). Comments contribute nothing, and neither does any
-    /// item with an EMPTY label: an anonymous group is for embedding (its owner reads `items`
-    /// directly), and "" as a key would collide the moment there were two.
+    /// empty — "asked, none apply" is an answer), rows as arrays, grids as tables. Comments
+    /// contribute nothing. An item with an EMPTY label answers under its place among the questions
+    /// instead — `"#2"` for the second item that is not a comment — since "" as a key would
+    /// collide the moment there were two.
     pub fn answers_toml(&self) -> String {
         let mut table = toml::value::Table::new();
-        for item in &self.items {
-            if matches!(item,
-                Item::Checkboxes { label, .. }
-                | Item::Radio { label, .. }
-                | Item::Text { label, .. }
-                | Item::Stepper { label, .. }
-                | Item::Rows { label, .. }
-                    if label.is_empty())
-            {
-                continue;
-            }
+        for (item, key) in self.answer_keys() {
             match item {
+                // Never among them: a comment is no question.
                 Item::Comment(_) => {}
-                Item::Checkboxes { label, options, .. } => {
+                Item::Checkboxes { options, .. } => {
                     let picked: Vec<toml::Value> = options
                         .iter()
                         .filter(|o| o.checked)
                         .map(|o| toml::Value::String(o.name.clone()))
                         .collect();
-                    table.insert(label.clone(), toml::Value::Array(picked));
+                    table.insert(key, toml::Value::Array(picked));
                 }
-                Item::Radio { label, options, chosen, .. } => {
+                Item::Radio { options, chosen, .. } => {
                     if let Some(option) = chosen.and_then(|index| options.get(index)) {
-                        table.insert(label.clone(), toml::Value::String(option.name.clone()));
+                        table.insert(key, toml::Value::String(option.name.clone()));
                     }
                 }
-                Item::Text { label, value, .. } => {
-                    table.insert(label.clone(), toml::Value::String(value.clone()));
+                Item::Text { value, .. } => {
+                    table.insert(key, toml::Value::String(value.clone()));
                 }
-                Item::Stepper { label, options, chosen } => {
+                Item::Stepper { options, chosen, .. } => {
                     if let Some(value) = options.get(*chosen) {
-                        table.insert(label.clone(), toml::Value::String(value.clone()));
+                        table.insert(key, toml::Value::String(value.clone()));
                     }
                 }
                 // Present even when empty, as a checkbox group is: "none" is an answer.
-                Item::Rows { label, rows } => {
+                Item::Rows { rows, .. } => {
                     let written = _written(rows).map(|row| toml::Value::String(row.to_string()));
-                    table.insert(label.clone(), toml::Value::Array(written.collect()));
+                    table.insert(key, toml::Value::Array(written.collect()));
                 }
                 // A grid answers in two dimensions, so it answers as a table of them: each row
                 // that has anything ticked maps to the columns it ticked. A row with none is
                 // omitted rather than written empty — unlike a checkbox group, where "asked,
                 // none apply" is itself the answer, a blank grid row is simply not part of it.
-                Item::Grid { label, columns, rows } => {
+                Item::Grid { columns, rows, .. } => {
                     let mut picked = toml::value::Table::new();
                     for row in rows {
                         let ticked: Vec<toml::Value> = row
@@ -1777,7 +1800,7 @@ impl Form {
                             picked.insert(row.label.clone(), toml::Value::Array(ticked));
                         }
                     }
-                    table.insert(label.clone(), toml::Value::Table(picked));
+                    table.insert(key, toml::Value::Table(picked));
                 }
             }
         }
@@ -1928,7 +1951,11 @@ mod tests {
         assert!(!answers.contains("Size"), "an unchosen radio is omitted: {answers}");
         assert!(!answers.contains("Pick what"), "comments are not answers: {answers}");
         let stepped = Form::new().stepper("Urgency", &["1", "2"], "2").stepper("", &["x"], "x");
-        assert_eq!(stepped.answers_toml(), "Urgency = \"2\"\n", "a stepper answers its value");
+        assert_eq!(
+            stepped.answers_toml(),
+            "\"#2\" = \"x\"\nUrgency = \"2\"\n",
+            "a stepper answers its value — one without a label, under its place"
+        );
         // The document must parse back — labels with spaces and quotes included.
         let form2 = Form::new().text("Full name", "O'Brien \"Bob\"");
         let parsed: toml::Value = toml::from_str(&form2.answers_toml()).expect("valid TOML out");
@@ -1937,6 +1964,38 @@ mod tests {
             Some("O'Brien \"Bob\""),
             "keys and values survive quoting"
         );
+    }
+
+    /// An item without a label answers under its place among the questions — every item but a
+    /// comment, labelled or not, counted from 1 — whatever kind it is. A comment takes no place.
+    #[test]
+    fn an_unlabelled_item_answers_under_its_place_among_the_questions() {
+        let mut form = Form::new()
+            .comment("About you")
+            .text("Name", "Ada")
+            .text("", "Main St 1")
+            .comment("How")
+            .radio("", &["fast", "slow"])
+            .checkboxes("", &["olives"])
+            .stepper("", &["S", "M"], "M")
+            .rows("", ["post office", ""])
+            .grid("", &["apt"], vec![GridRow::named("zed").cells(vec![GridCell::set(None)])]);
+        let Item::Radio { chosen, .. } = &mut form.items[4] else { panic!() };
+        *chosen = Some(0);
+        let answers: toml::Table = toml::from_str(&form.answers_toml()).expect("valid TOML out");
+        let expected: toml::Table = toml::from_str(
+            r##"
+            Name = "Ada"
+            "#2" = "Main St 1"
+            "#3" = "fast"
+            "#4" = []
+            "#5" = "M"
+            "#6" = ["post office"]
+            "#7" = { zed = ["apt"] }
+            "##,
+        )
+        .unwrap();
+        assert_eq!(answers, expected);
     }
 
     // ——— requirements, conflicts, and what they do to Submit ———————————————

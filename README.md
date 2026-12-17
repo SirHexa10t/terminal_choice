@@ -133,14 +133,16 @@ section's options that a reader who folded that section will not see. (A form-le
 sits between groups and is always visible.)
 
 Text fields, steppers, checkbox groups and rows always appear (an empty array means "asked, none
-apply"); a radio nobody picked is omitted. Exit codes: `0` submitted, `1` cancelled (nothing printed), `2` the
-form, file, or terminal was unusable.
+apply"); a radio nobody picked is omitted. An item with no label answers under its place among the
+questions — `"#2"` for the second item that is not a comment — so a comment added anywhere, a `#`
+line in a file included, moves no key. Exit codes: `0` submitted, `1` cancelled (nothing printed),
+`2` the form, file, or terminal was unusable.
 
 ## The menu
 
 The simplest thing here, for the question "which of these?": a numbered list and a number typed in
-answer. No cursor — digits accumulate, `Enter` picks, `Backspace` edits, and `Esc` cancels (so does
-`Ctrl+C` pressed twice, as on a form; see *Keys*). An option
+answer. No cursor — digits accumulate, `Enter` picks, `Backspace` edits, and `Esc` cancels at once
+(`Ctrl+C` too, pressed twice as on a form; see *Keys*). An option
 can be *locked*: shown dimmed with the reason, and refused with it if its number is typed, which is
 how a menu says what will be on offer without pretending it already is. One option can be the
 *zeroth*: numbered 0 and shown first, set apart from the list — a new item beside the existing ones
@@ -182,10 +184,9 @@ takes the search back instead of cancelling the form. `Ctrl+S` submits from wher
 and does nothing while an objection stands, exactly like `Enter` on the dimmed button. `Tab` folds
 the section the cursor is in, landing on its `>`, on forms that fold; it is not listed on ones that
 do not. `Enter` confirms on `[ Submit ]` and otherwise hops to the next row, so
-fill-Enter-fill-Enter walks the form. `Esc` cancels, and so does `Ctrl+C` pressed twice in a row:
-the first press only puts "press ctrl+c again to cancel" where the keys line was, and any other key,
-or two seconds, takes it back. On a searchable form `Esc` asks for a second press too — it is also
-how the search is left, and one press too many would lose the form.
+fill-Enter-fill-Enter walks the form. `Esc` or `Ctrl+C`, pressed twice in a row, cancels: the first
+press only says what a second would do — "press ctrl+c again to cancel" — where the keys line was,
+and any other key, or two seconds, takes it back: one press too many would lose the form.
 
 The keys line under the form names only the keys that form answers to — no `Space` where there is
 nothing to pick, no `Ctrl+A` where there are no boxes — and wraps between keys on a terminal too
@@ -205,4 +206,5 @@ Four dependencies: `console` (keys, styling, line clearing), `toml` (definitions
 the whole run, and one blocking `poll`, so an idle form costs no CPU). Rendering and key
 handling are pure functions (`ui::compose`, `ui::apply`), tested without a terminal; `run` is the
 small loop that connects them to one. Duplicate labels are rejected at definition time — answers
-are keyed by label, and two fields sharing one would silently shadow each other.
+are keyed by label, and two fields sharing one would silently shadow each other. A label spelled as
+an unlabelled item's place (`#2`) is rejected for the same reason.
