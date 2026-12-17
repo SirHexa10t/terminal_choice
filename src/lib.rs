@@ -1,7 +1,8 @@
 //! Interactive terminal forms: put a form on the terminal, hand back what the user chose.
 //!
 //! A form is a sequence of [`Item`]s — checkbox groups (choose many), radio groups (choose one),
-//! steppers (one value of a list, stepped through in place), text fields, and comments, which are
+//! steppers (one value of a list, stepped through in place), text fields, rows of text (a list the
+//! user lengthens, shortens and reorders), and comments, which are
 //! display-only: the cursor skips them and nothing can change them. Within a choice group, options may carry sub-titles of their own, and may be
 //! fixed — shown and counted, but not the user's to change. Build one in code (the builder methods on [`Form`]), from CLI-style args
 //! ([`Form::from_args`]), or from a TOML file ([`Form::from_toml`]); then [`run`] it, and read
@@ -23,7 +24,9 @@
 //!   — enough for "these were ticked together", which is most of them.
 //!
 //! Warnings never gate anything: an odd set of answers is still an answer, and every one of them
-//! can be submitted while every warning shows.
+//! can be submitted while every warning shows. Where an answer must not go through, the caller
+//! objects instead, via [`run_with_objections`]: its lines show under Submit with the form's own
+//! [`Form::objections`], and the form will not submit while one stands.
 //!
 //! One thing a run marks on its own, needing nothing from the caller: a checkbox that the form
 //! ARRIVED with ticked and the user has since cleared is drawn red. Only that direction — a form
@@ -31,6 +34,7 @@
 //! clearing a tick the form asserted reads as undoing a fact, and is worth seeing before submit.
 
 mod comments;
+mod date_format;
 mod definition;
 pub mod menu;
 pub mod prompts;
@@ -38,7 +42,7 @@ pub mod ui;
 
 pub use prompts::{prompt_Yn, prompt_yN, prompt_yn}; // capitals mirror the [Y/n]/[y/N] each prints
 pub use menu::{run_menu, Chosen, Menu, Pick};
-pub use ui::{run, run_with_warnings, tint, Outcome};
+pub use ui::{run, run_with_objections, run_with_warnings, tint, CancelKey, Outcome};
 
 /// One entry of a form, in display order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,11 +82,22 @@ pub enum Item {
         columns: Vec<String>,
         rows: Vec<GridRow>,
     },
+    /// Lines of text, one per row, as many as the user makes: for a list whose length is theirs
+    /// to decide. Each row is edited as a text field is; Ctrl+N opens a row below the cursor,
+    /// Ctrl+D deletes the cursor's, Alt+↑/↓ move it past its neighbour, and Ctrl+Z takes back the
+    /// latest of those — or the latest row's typing, which is one step however much there was.
+    ///
+    /// Never without a row to type in: an item with none is drawn with one blank, and deleting
+    /// the last row blanks it. A blank row is no answer — see [`Form::row_values`].
+    Rows { label: String, rows: Vec<String> },
 }
 
 /// What a text field takes as it is typed. A character it doesn't take is refused as the key is
 /// pressed, so the field never holds what it can't take — no answer to check afterwards.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+///
+/// Where every key can fit and the whole still not be an answer — `13` for a month — the field
+/// also objects to the whole until it is put right: see [`Form::objections`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Accepts {
     /// Anything typed.
@@ -92,11 +107,31 @@ pub enum Accepts {
     /// and `.` — never `-` first, which reads as an option, nor `.`, which hides the file. A space
     /// types as `-`; anything else is refused.
     FileName,
+    /// A whole number, from `min` to `max` where either is given. Takes digits, and a `-` first
+    /// where the range reaches below zero; anything else is refused. A value out of the range, or
+    /// no number at all — a lone `-` — is objected to rather than refused: a field passes through
+    /// such values while it is typed over, and refusing the keys that make them would block the
+    /// way to one that will do.
+    Number { min: Option<i64>, max: Option<i64> },
+    /// A date, a time, or both, written in `format`, which the field's header shows: `YYYY-MM-DD`
+    /// (what a definition that names none gets), `DD/MM/YY`, `HH:MM`, `YYYY-MM-DD HH:MM`… `YYYY`
+    /// or `YY` is a year, `MM` a month, `DD` a day, `HH` an hour, `MM` after `HH` or before `SS`
+    /// a minute, and `SS` a second, in either case; anything else is written as it is.
+    ///
+    /// Takes digits, and a separator: any of ` -/.:`, or a character the format writes, types as
+    /// the one the format has where the caret is — whichever a hand is used to. Anything else is
+    /// refused. A value not so written, or naming no moment there is — `2026-02-30`, `25:00`, a
+    /// `2026-2-3` with its parts not written in full — is objected to.
+    Date { format: String },
+    /// Anything typed, drawn as one `•` per character — a password, a key — so the screen shows
+    /// how much is typed and never what. The answer is the text itself.
+    Secret,
 }
 
 impl Accepts {
-    /// What typing `typed` at the end of `before` adds to it: `typed`, what it types as, or —
-    /// refused — nothing.
+    /// What typing `typed` after `before` — the text ahead of the caret — puts there: `typed`, what
+    /// it types as, or — refused — nothing. A control character is never text, whatever the field
+    /// takes: a key with no name of its own (Ctrl+N, say) arrives as one, and typed nothing.
     ///
     /// ```
     /// # use terminal_choice::Accepts;
@@ -104,19 +139,88 @@ impl Accepts {
     /// assert_eq!(Accepts::FileName.typed("car", '/'), None);
     /// assert_eq!(Accepts::FileName.typed("", '.'), None, "no hidden file");
     /// assert_eq!(Accepts::Anything.typed("", '/'), Some('/'));
+    /// assert_eq!(Accepts::Anything.typed("", '\u{e}'), None, "Ctrl+N types nothing");
+    /// let month = Accepts::Number { min: Some(1), max: Some(12) };
+    /// assert_eq!((month.typed("1", '3'), month.typed("", '-')), (Some('3'), None));
+    /// let day = Accepts::Date { format: "DD/MM/YY".into() };
+    /// assert_eq!((day.typed("04", '-'), day.typed("04", 'x')), (Some('/'), None));
     /// ```
     #[must_use]
-    pub fn typed(self, before: &str, typed: char) -> Option<char> {
+    pub fn typed(&self, before: &str, typed: char) -> Option<char> {
         match self {
-            Self::Anything => Some(typed),
+            Self::Anything | Self::Secret => (!typed.is_control()).then_some(typed),
             Self::FileName => {
                 let typed = if typed == ' ' { '-' } else { typed };
                 let fits = typed.is_alphanumeric() || matches!(typed, '-' | '_' | '.');
                 let leads = before.is_empty() && matches!(typed, '-' | '.');
                 (fits && !leads).then_some(typed)
             }
+            Self::Number { min, .. } => match typed {
+                '0'..='9' => Some(typed),
+                // Anywhere but first, or in a range that stays at zero or above, a `-` can never
+                // be part of the answer — the one key a number can refuse for its range.
+                '-' if before.is_empty() && min.is_none_or(|min| min < 0) => Some('-'),
+                _ => None,
+            },
+            // A digit anywhere, though a ninth one cannot make a `YYYY-MM-DD` either: typing over
+            // a date is erasing a digit and typing its replacement, and the field in between is
+            // no date already. A key-by-key rule strict enough to refuse those would refuse the
+            // erasing too — so the shape is left to the objection, and only a separator is put
+            // where the format writes one.
+            Self::Date { format } => match typed {
+                '0'..='9' => Some(typed),
+                _ => date_format::separator(format, before.chars().count(), typed),
+            },
         }
     }
+
+    /// Whether `value` is what a field could come to hold by typing alone: each character just
+    /// what [`Accepts::typed`] puts there, after the ones before it.
+    ///
+    /// What lets an edit in the MIDDLE keep the field's promise. Typing is judged as it happens,
+    /// but erasing can break a value too — the `a` of `a.toml` erased leaves a hidden file's name.
+    pub(crate) fn holds(&self, value: &str) -> bool {
+        value.char_indices().all(|(at, typed)| self.typed(&value[..at], typed) == Some(typed))
+    }
+
+    /// What a field taking this says against `value` as its answer, in the words that follow its
+    /// label — `takes a whole number from 1 to 12` — or `None` when the value will do.
+    ///
+    /// The words say what the field takes rather than what is wrong with the value, so one line
+    /// is right about every way of being wrong: out of range, a lone `-`, the 30th of February.
+    ///
+    /// Blank is never objected to: it answers `""`, as any text field left blank does. A caller
+    /// that needs a value says so with [`crate::run_with_objections`].
+    pub(crate) fn objection(&self, value: &str) -> Option<String> {
+        if value.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Anything | Self::FileName | Self::Secret => None,
+            Self::Number { min, max } => {
+                // `holds` first, because `parse` alone would take a `+5` a prefill brought in.
+                let fits = self.holds(value)
+                    && value.parse::<i64>().is_ok_and(|number| {
+                        min.is_none_or(|min| number >= min) && max.is_none_or(|max| number <= max)
+                    });
+                let range = match (min, max) {
+                    (Some(min), Some(max)) => format!(" from {min} to {max}"),
+                    (Some(min), None) => format!(" of at least {min}"),
+                    (None, Some(max)) => format!(" of at most {max}"),
+                    (None, None) => String::new(),
+                };
+                (!fits).then(|| format!("takes a whole number{range}"))
+            }
+            Self::Date { format } => (!date_format::fits(format, value))
+                .then(|| format!("takes {} written {format}", date_format::kind(format))),
+        }
+    }
+}
+
+/// The rows of an [`Item::Rows`] that are answers: every one but the blank, which is a row opened
+/// and never written.
+fn _written(rows: &[String]) -> impl Iterator<Item = &str> {
+    rows.iter().map(String::as_str).filter(|row| !row.trim().is_empty())
 }
 
 /// One box of the filter block: which entries it governs, and the words on it.
@@ -597,6 +701,20 @@ impl Condition {
     }
 }
 
+/// One step Ctrl+Z can take back in an [`Item::Rows`]: the item's rows as they stood before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undo {
+    /// The item it was taken in.
+    pub item: usize,
+    /// That item's rows before it.
+    pub rows: Vec<String>,
+    /// The row the cursor was on, which it goes back to when the step is undone.
+    pub row: usize,
+    /// Whether the step is typing in `row`. More typing in that row joins the step rather than
+    /// starting another, so a row's edit is taken back whole.
+    pub typing: bool,
+}
+
 /// A form: an optional title and the items, in the order they show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Form {
@@ -636,6 +754,21 @@ pub struct Form {
     /// Addressed by position rather than by heading text because two sections may legitimately be
     /// called the same thing. Meaningless while `collapsible` is false, and ignored then.
     pub collapsed: std::collections::BTreeSet<(usize, usize)>,
+    /// Where the caret stands in each line of text it was moved in, as `(item, slot)` → how many
+    /// characters it stands back from the line's END. A text field is slot 0 of its item.
+    ///
+    /// Display state, like `collapsed`: the answer is the text, wherever the caret is. Each line
+    /// keeps its own, so a field left and come back to has the caret where it was left — all but a
+    /// rows item's, whose caret is the cursor's row's alone: it goes on with the cursor to the row
+    /// above or below at the same column, and is forgotten when the cursor leaves the list.
+    ///
+    /// Counted from the end, because that is where a caret mostly is: a line it was never moved
+    /// in — every line, until ← is pressed in it — has no entry and its caret at its end, where
+    /// typing adds to what is there. Typing and erasing at the caret leave the count standing.
+    pub carets: std::collections::BTreeMap<(usize, usize), usize>,
+    /// What Ctrl+Z can take back in the rows items, latest last — see [`Item::Rows`]. Run state,
+    /// like `carets`: the answers are the rows as they stand.
+    pub undo: Vec<Undo>,
     /// The filter boxes, in display order — see [`Form::filters`]. Empty means no filter block,
     /// which is every form that never asks.
     pub filters: Vec<Rule>,
@@ -644,6 +777,16 @@ pub struct Form {
     /// Which filter boxes are currently CLEARED, by [`Rule::label`]. Display state, like
     /// `collapsed`: an entry filtered out of sight keeps every answer it had.
     pub excluded: std::collections::BTreeSet<String>,
+    /// Whether `/` opens a search line — see [`Form::searchable`]. Off by default, and a
+    /// whole-form choice, as folding is.
+    pub searchable: bool,
+    /// The search line's words while it is open; `None` while it is shut, which is every form
+    /// until `/` is pressed. Display state, like `excluded`: an entry searched out of sight keeps
+    /// every answer it had. See [`Form::searched_out`].
+    pub search: Option<String>,
+    /// A cancel key pressed once, while it waits for its second press — see [`CancelKey`]. Run
+    /// state, like `undo`: the next key takes it back, and so do two seconds without one.
+    pub cancelling: Option<CancelKey>,
     /// Entries the caller has RULED OUT — greyed out, not hidden, and not the user's to change.
     /// Each [`Rule::label`] says WHY, so a caller can explain itself.
     ///
@@ -745,6 +888,69 @@ impl Form {
     pub fn file_name(mut self, label: impl Into<String>, prefill: impl Into<String>) -> Self {
         let (label, value) = (label.into(), prefill.into());
         self.items.push(Item::Text { label, value, accepts: Accepts::FileName });
+        self
+    }
+
+    /// A text field taking a whole number in `range` — `1..=12`, `0..`, or `..` for any — see
+    /// [`Accepts::Number`]; optionally pre-filled. A range with nothing in it objects to every
+    /// number.
+    pub fn number(
+        mut self,
+        label: impl Into<String>,
+        prefill: impl Into<String>,
+        range: impl std::ops::RangeBounds<i64>,
+    ) -> Self {
+        use std::ops::Bound;
+        let min = match range.start_bound() {
+            Bound::Included(&min) => Some(min),
+            Bound::Excluded(&min) => Some(min.saturating_add(1)),
+            Bound::Unbounded => None,
+        };
+        let max = match range.end_bound() {
+            Bound::Included(&max) => Some(max),
+            Bound::Excluded(&max) => Some(max.saturating_sub(1)),
+            Bound::Unbounded => None,
+        };
+        let (label, value) = (label.into(), prefill.into());
+        self.items.push(Item::Text { label, value, accepts: Accepts::Number { min, max } });
+        self
+    }
+
+    /// A text field taking a date, a time or both, written in `format` — `"YYYY-MM-DD"`,
+    /// `"DD/MM/YY"`, `"HH:MM"`: see [`Accepts::Date`] — optionally pre-filled. Its header shows the
+    /// format, `Due (DD/MM/YY):`, since nothing else would say it before the field objects.
+    ///
+    /// The format is taken as written: a letter that makes no part, like the `M` of `YYYY-M-DD`, is
+    /// a character the field types as it is. A definition is refused one instead.
+    pub fn date(
+        mut self,
+        label: impl Into<String>,
+        prefill: impl Into<String>,
+        format: impl Into<String>,
+    ) -> Self {
+        let (label, value) = (label.into(), prefill.into());
+        self.items.push(Item::Text { label, value, accepts: Accepts::Date { format: format.into() } });
+        self
+    }
+
+    /// A text field drawn as one `•` per character — see [`Accepts::Secret`] — optionally
+    /// pre-filled.
+    pub fn secret(mut self, label: impl Into<String>, prefill: impl Into<String>) -> Self {
+        let (label, value) = (label.into(), prefill.into());
+        self.items.push(Item::Text { label, value, accepts: Accepts::Secret });
+        self
+    }
+
+    /// Lines of text the user can add to, delete and reorder — see [`Item::Rows`] — opening with
+    /// `rows`. Any list of strings, owned or not, where a group's options are `&[&str]`: options
+    /// are mostly written into the code, and rows are mostly data read from somewhere.
+    pub fn rows(
+        mut self,
+        label: impl Into<String>,
+        rows: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let rows = rows.into_iter().map(Into::into).collect();
+        self.items.push(Item::Rows { label: label.into(), rows });
         self
     }
 
@@ -1026,21 +1232,40 @@ impl Form {
 
     /// Every reason this form refuses to be submitted, as lines to show. Empty means it will go.
     ///
-    /// The two sources meet HERE and nowhere else. A conflict is a fact about the FORM — one rule
+    /// The sources meet HERE and nowhere else. A conflict is a fact about the FORM — one rule
     /// over the whole of it, at most one — and a requirement is a fact about an ENTRY — one rule
     /// per entry, at least one. They are stated in different places for that
     /// reason, and they arrive at the same button, which is why the refusal is one function
-    /// rather than two competing ones.
+    /// rather than competing ones. The third source is a field's value that its [`Accepts`]
+    /// objects to — a number out of its range, a date that is no date — named by the field's
+    /// label, since the line is drawn under Submit and not beside the field.
     #[must_use]
     pub fn objections(&self) -> Vec<String> {
         let conflicts = self.conflicts().into_iter().map(|rule| rule.label.clone());
         let unmet = self.unmet().into_iter().map(|want| format!("nothing chosen is `{want}`"));
-        conflicts.chain(unmet).collect()
+        let values = self.items.iter().filter_map(|item| match item {
+            Item::Text { label, value, accepts } => {
+                accepts.objection(value).map(|why| format!("{label} {why}"))
+            }
+            _ => None,
+        });
+        conflicts.chain(unmet).chain(values).collect()
     }
 
     /// Make the sub-titles fold (see `collapsible`). Every section opens expanded.
     pub fn collapsible(mut self) -> Self {
         self.collapsible = true;
+        self
+    }
+
+    /// Let `/` open a search line at the top of the form: the entries shown are then the ones
+    /// whose row holds every word typed there — see [`Form::searched_out`]. For the long lists,
+    /// where finding the entry is most of the work. Hidden entries keep their answers.
+    ///
+    /// Called "search" because "filter" is taken: a filter box hides by what an entry IS, its
+    /// tags, which the caller chose; a search hides by what an entry SAYS, which the user types.
+    pub fn searchable(mut self) -> Self {
+        self.searchable = true;
         self
     }
 
@@ -1167,9 +1392,10 @@ impl Form {
         head + 1..end
     }
 
-    /// Whether slot `slot` of item `index` is out of sight, folded away or filtered away.
+    /// Whether slot `slot` of item `index` is out of sight, folded away, filtered away or searched
+    /// away.
     ///
-    /// One predicate for both, because everything downstream — what draws, what the cursor can
+    /// One predicate for all, because everything downstream — what draws, what the cursor can
     /// reach — cares only THAT a row is not shown. Two would be two chances to check one and
     /// forget the other.
     pub(crate) fn hidden(&self, index: usize, slot: usize) -> bool {
@@ -1177,22 +1403,79 @@ impl Form {
             && self
                 .section_head(index, slot)
                 .is_some_and(|head| self.collapsed.contains(&(index, head)));
-        folded || self.filtered_out(index, slot)
+        folded || self.filtered_out(index, slot) || self.searched_out(index, slot)
     }
 
-    /// Whether every slot of the section opened at `head` has been filtered away.
+    /// Whether every slot of the section opened at `head` has been filtered or searched away.
     ///
     /// A section emptied by a filter is not drawn at all. Leaving its `v`/`^` behind would fill
     /// the screen with headings over nothing, which is the opposite of what a filter is for —
-    /// and folding an empty section is a control that does nothing.
+    /// and folding an empty section is a control that does nothing. A search empties one the same
+    /// way, and for the same reason.
     pub(crate) fn section_emptied(&self, index: usize, head: usize) -> bool {
         // Comment rows are not counted: a section whose every OPTION is filtered away is empty,
         // whatever it says about itself.
-        self.filter_boxes().next().is_some()
+        (self.filter_boxes().next().is_some() || !self.search_words().is_empty())
             && (head..=self.section_tail(index, head))
                 .filter(|slot| !self.comment_at(index, *slot))
-                .all(|slot| self.filtered_out(index, slot))
+                .all(|slot| self.filtered_out(index, slot) || self.searched_out(index, slot))
     }
+
+    /// Whether the search leaves slot `slot` of item `index` out: the search line has words, and
+    /// the entry's own row — its name and its note, colour aside, case aside — lacks one of them.
+    ///
+    /// EVERY word, because a word typed is a word more to narrow by: `fire fox` should find
+    /// Firefox and not every row that says either. Each is found anywhere in the row, the middle
+    /// of a word included, so a few letters of a name find it. Its row only — not its section's
+    /// title, nor its tags, which are not drawn: a match the reader cannot see on the row is a row
+    /// they cannot account for.
+    ///
+    /// A comment row follows its section, as it does under a filter: out exactly when everything
+    /// it comments on is. Text fields and steppers are no list's entries, and never searched out.
+    #[must_use]
+    pub fn searched_out(&self, index: usize, slot: usize) -> bool {
+        let words = self.search_words();
+        if words.is_empty() {
+            return false;
+        }
+        if self.comment_at(index, slot) {
+            return self.section_head(index, slot).is_some_and(|head| self.section_emptied(index, head));
+        }
+        let row = match self.items.get(index) {
+            Some(Item::Checkboxes { options, .. } | Item::Radio { options, .. }) => {
+                options.get(slot).map(|option| (&option.name, &option.note))
+            }
+            Some(Item::Grid { rows, .. }) => rows.get(slot).map(|row| (&row.label, &row.note)),
+            _ => None,
+        };
+        let Some((name, note)) = row else { return false };
+        let said = format!("{name} {}", note.as_deref().unwrap_or_default());
+        let said = console::strip_ansi_codes(&said).to_lowercase();
+        !words.iter().all(|word| said.contains(word.as_str()))
+    }
+
+    /// How many entries the search finds: every one it leaves in sight, folded away or not, that
+    /// no filter box has hidden — the count the search line shows.
+    pub(crate) fn found(&self) -> usize {
+        (0..self.items.len())
+            .flat_map(|index| (0..self.slots(index)).map(move |slot| (index, slot)))
+            .filter(|&(index, slot)| {
+                !self.comment_at(index, slot)
+                    && !self.filtered_out(index, slot)
+                    && !self.searched_out(index, slot)
+            })
+            .count()
+    }
+
+    /// The search line's words, lowercased — none while it is shut or blank.
+    pub(crate) fn search_words(&self) -> Vec<String> {
+        let typed = self.search.as_deref().unwrap_or_default();
+        typed.split_whitespace().map(str::to_lowercase).collect()
+    }
+
+    /// Where the search line's caret is kept in [`Form::carets`]: past every item's place, as the
+    /// line belongs to none of them.
+    pub(crate) const SEARCH_LINE: (usize, usize) = (usize::MAX, 0);
 
     /// Strip colour codes from everything displayed (see `scrub_colors`).
     pub fn scrub_colors(mut self) -> Self {
@@ -1206,6 +1489,11 @@ impl Form {
     ///
     /// ```toml
     /// title = "Optional title"
+    /// searchable = true            # optional: `/` opens a search line — see `Form::searchable`
+    /// aligned = true               # optional: comments line up with options — see `Form::aligned`
+    /// mirror_duplicates = true     # optional: alike-worded boxes are one — see
+    ///                              # `Form::mirror_duplicates`
+    /// scrub_colors = true          # optional: no colour codes shown — see `Form::scrub_colors`
     ///
     /// [[item]]
     /// kind = "comment"
@@ -1242,6 +1530,26 @@ impl Form {
     /// kind = "text"
     /// label = "Name"
     /// value = "optional prefill"
+    /// accepts = "file-name"        # optional: "anything" (the default), "file-name",
+    ///                              # "number", "date" or "secret" — see `Accepts`
+    ///
+    /// [[item]]
+    /// kind = "text"
+    /// label = "Month"
+    /// accepts = "number"
+    /// min = 1                      # optional, as is `max`: both ends are in
+    /// max = 12
+    ///
+    /// [[item]]
+    /// kind = "text"
+    /// label = "Start"
+    /// accepts = "date"
+    /// format = "DD/MM/YY HH:MM"    # optional: "YYYY-MM-DD" by default — see `Accepts::Date`
+    ///
+    /// [[item]]
+    /// kind = "rows"
+    /// label = "Errands"
+    /// rows = ["post office", "bank"]  # optional: the rows it opens with
     ///
     /// # Cautions, shown while their condition holds. Optional, any number. Each file states its
     /// # own rules and its own wording — nothing about them is known to this crate in advance.
@@ -1394,6 +1702,16 @@ impl Form {
         })
     }
 
+    /// The rows of the rows item called `label`, in order, the blank ones left out — none when
+    /// there is no such item, as for a checkbox group nobody ticked.
+    pub fn row_values(&self, label: &str) -> Vec<&str> {
+        let rows = self.items.iter().find_map(|item| match item {
+            Item::Rows { label: l, rows } if l == label => Some(rows),
+            _ => None,
+        });
+        rows.map_or_else(Vec::new, |rows| _written(rows).collect())
+    }
+
     /// Every answer as one TOML document, labels as keys: text fields and steppers as strings,
     /// radios as strings (omitted while unchosen), checkbox groups as arrays (present even when
     /// empty — "asked, none apply" is an answer). Comments contribute nothing, and neither does any
@@ -1407,6 +1725,7 @@ impl Form {
                 | Item::Radio { label, .. }
                 | Item::Text { label, .. }
                 | Item::Stepper { label, .. }
+                | Item::Rows { label, .. }
                     if label.is_empty())
             {
                 continue;
@@ -1433,6 +1752,11 @@ impl Form {
                     if let Some(value) = options.get(*chosen) {
                         table.insert(label.clone(), toml::Value::String(value.clone()));
                     }
+                }
+                // Present even when empty, as a checkbox group is: "none" is an answer.
+                Item::Rows { label, rows } => {
+                    let written = _written(rows).map(|row| toml::Value::String(row.to_string()));
+                    table.insert(label.clone(), toml::Value::Array(written.collect()));
                 }
                 // A grid answers in two dimensions, so it answers as a table of them: each row
                 // that has anything ticked maps to the columns it ticked. A row with none is
@@ -1709,6 +2033,119 @@ mod tests {
 
         let sound = table(&[("ncmpcpp", &[], &["audio-backend"], true), ("mpd", &["audio-backend"], &[], true)]);
         assert!(sound.objections().is_empty(), "nothing to say, so it may go");
+    }
+
+    /// A field's value is the third source, named by the field's label — the line is drawn under
+    /// Submit, away from the field — and listed after the other two. A plain text field takes
+    /// anything, so it never objects.
+    #[test]
+    fn a_value_its_field_will_not_take_is_an_objection_naming_the_field() {
+        let mut form = table(&[("ncmpcpp", &[], &["audio-backend"], true)])
+            .number("Month", "13", 1..=12)
+            .date("Due", "2026-02-30", "YYYY-MM-DD")
+            .text("Name", "13");
+        assert_eq!(
+            form.objections(),
+            [
+                "nothing chosen is `audio-backend`",
+                "Month takes a whole number from 1 to 12",
+                "Due takes a date written YYYY-MM-DD",
+            ]
+        );
+        for (index, fixed) in [(1, "12"), (2, "2026-02-28")] {
+            let Item::Text { value, .. } = &mut form.items[index] else { panic!("a field") };
+            *value = fixed.to_string();
+        }
+        assert_eq!(form.objections(), ["nothing chosen is `audio-backend`"]);
+    }
+
+    /// A number field takes digits, and a `-` only first and only where the range reaches below
+    /// zero: the keys a number in its range can be typed with. Every other key is refused.
+    #[test]
+    fn a_number_field_takes_digits_and_a_minus_where_one_can_lead() {
+        let month = Accepts::Number { min: Some(1), max: Some(12) };
+        let offset = Accepts::Number { min: Some(-5), max: Some(5) };
+        let any = Accepts::Number { min: None, max: None };
+        assert_eq!(month.typed("1", '3'), Some('3'), "13 is no month, but a month's keys type it");
+        assert_eq!(
+            (month.typed("", '-'), offset.typed("", '-'), any.typed("", '-')),
+            (None, Some('-'), Some('-')),
+            "a minus only where a number below zero is in range"
+        );
+        assert_eq!(offset.typed("3", '-'), None, "a minus leads or is nothing");
+        for refused in ['a', ' ', '.', ',', '+', '\u{e}'] {
+            assert_eq!(any.typed("1", refused), None, "{refused:?}");
+        }
+    }
+
+    /// What a number field says against a value is what it takes, so one line is right about
+    /// every way of being wrong. Blank is no number and no objection: it answers `""`.
+    #[test]
+    fn a_number_field_objects_to_what_is_out_of_range_or_no_number() {
+        let says = |min, max, value| Accepts::Number { min, max }.objection(value);
+        let month = |value| says(Some(1), Some(12), value);
+        assert_eq!((month("1"), month("12"), month("07")), (None, None, None));
+        for wrong in ["0", "13", "-", "-1", "+5", "99999999999999999999"] {
+            assert_eq!(month(wrong).as_deref(), Some("takes a whole number from 1 to 12"), "{wrong:?}");
+        }
+        assert_eq!(month(""), None, "blank");
+        assert_eq!(says(Some(1), None, "0").as_deref(), Some("takes a whole number of at least 1"));
+        assert_eq!(says(None, Some(12), "13").as_deref(), Some("takes a whole number of at most 12"));
+        assert_eq!(says(None, None, "-").as_deref(), Some("takes a whole number"));
+        assert_eq!(says(None, None, "-9223372036854775808"), None, "the whole of i64");
+    }
+
+    /// A date field takes digits, and a separator — whichever one a hand is used to — which types
+    /// as the one its format writes at the caret. Every other key is refused.
+    #[test]
+    fn a_date_field_takes_digits_and_types_any_separator_as_its_format_s() {
+        let iso = Accepts::Date { format: "YYYY-MM-DD".into() };
+        let keys = [('7', Some('7')), ('-', Some('-')), (' ', Some('-')), ('/', Some('-')), (':', Some('-'))];
+        for (key, typed) in keys.into_iter().chain([('a', None), ('\u{e}', None)]) {
+            assert_eq!(iso.typed("2026", key), typed, "{key:?}");
+        }
+        assert_eq!(Accepts::Date { format: "HH:MM".into() }.typed("09", '.'), Some(':'));
+    }
+
+    /// A date is a day of the calendar written as its format says: for `YYYY-MM-DD` four digits,
+    /// two and two, a month the year has and a day the month has — the 29th of February by the
+    /// Gregorian leap-year rule. The objection names the format, and what it asks for.
+    #[test]
+    fn a_date_field_objects_to_what_is_no_day_of_the_calendar() {
+        let iso = Accepts::Date { format: "YYYY-MM-DD".into() };
+        for date in ["2026-12-04", "2024-02-29", "2000-02-29", "2026-04-30", "0001-01-01"] {
+            assert_eq!(iso.objection(date), None, "{date}");
+        }
+        let wrong = [
+            "2026-02-29", "1900-02-29", "2026-04-31", "2026-13-01", "2026-00-10", "2026-12-00",
+            "2026-12-4", "2026-1-04", "26-12-04", "20261204", "2026-12-04-", "2026--12-04", "-",
+        ];
+        for value in wrong {
+            assert_eq!(iso.objection(value).as_deref(), Some("takes a date written YYYY-MM-DD"), "{value}");
+        }
+        assert_eq!(iso.objection(""), None, "blank");
+        let says = |format: &str, value: &str| Accepts::Date { format: format.into() }.objection(value);
+        assert_eq!(says("HH:MM", "25:00").as_deref(), Some("takes a time written HH:MM"));
+        assert_eq!(
+            says("YYYY-MM-DD HH:MM", "2026-12-04 9:30").as_deref(),
+            Some("takes a date and time written YYYY-MM-DD HH:MM")
+        );
+        assert_eq!(says("DD/MM/YY", "04/12/26"), None);
+    }
+
+    /// The builder reads a Rust range as Rust reads it — `1..13` stops short of 13 — into the two
+    /// bounds a number field keeps, either end open.
+    #[test]
+    fn a_number_field_s_range_is_read_as_rust_reads_it() {
+        let bounds = |form: Form| match form.items[0] {
+            Item::Text { accepts: Accepts::Number { min, max }, .. } => (min, max),
+            _ => panic!("a number field"),
+        };
+        assert_eq!(bounds(Form::new().number("n", "", 1..=12)), (Some(1), Some(12)));
+        assert_eq!(bounds(Form::new().number("n", "", 1..13)), (Some(1), Some(12)));
+        assert_eq!(bounds(Form::new().number("n", "", 0..)), (Some(0), None));
+        assert_eq!(bounds(Form::new().number("n", "", ..=5)), (None, Some(5)));
+        assert_eq!(bounds(Form::new().number("n", "", ..)), (None, None));
     }
 
     /// A grid row is chosen if ANY of its columns is: the columns are alternative ways of having

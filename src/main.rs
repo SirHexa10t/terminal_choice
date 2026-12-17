@@ -9,11 +9,21 @@ const USAGE: &str = "\
 terminal_choice — fill a form in the terminal, get the answers as TOML on stdout
 
   terminal_choice --file FORM.toml [--run-checks]
-  terminal_choice [--title T] [--comment TEXT] [--checkbox SPEC] [--radio SPEC] [--stepper SPEC]
-                  [--text SPEC] [--file-name SPEC] …
+  terminal_choice [--title T] [SWITCH …] [--comment TEXT] [--checkbox SPEC] [--radio SPEC]
+                  [--stepper SPEC] [--text SPEC] [--file-name SPEC] [--number SPEC] [--date SPEC]
+                  [--secret SPEC] …
 
 --run-checks answers a file's check_if / enabled_if predicates by running each as a shell
 command: exit 0 means yes. Off by default — a definition file is someone's shell to run.
+
+Switches, for the whole form; in a file, the same names with _ for - (searchable = true):
+  --searchable          / opens a search line above the form, narrowing its lists to the
+                        entries that say every word typed there. Esc on that line shuts it;
+                        elsewhere on such a form, Esc cancels only when pressed twice
+  --aligned             indents comments by a checkbox's width, so comments and options that
+                        interleave line up as one table
+  --mirror-duplicates   makes checkboxes worded alike one entry: ticking one ticks the others
+  --scrub-colors        strips colour codes from everything the form shows
 
 Field flags build the form in the order given. SPEC grammars:
   --checkbox \"Label: opt, opt, …\"     pre-check with a trailing   = opt, opt
@@ -21,8 +31,16 @@ Field flags build the form in the order given. SPEC grammars:
   --stepper  \"Label: opt, opt, …\"     open on a trailing          = opt  (else the first)
   --text     \"Label\"                  pre-fill with               = value
   --file-name \"Label\"                 as --text, taking only what a file's name can be
+  --number   \"Label: MIN..MAX\"        as --text, taking a whole number in the range: both ends in,
+                                      either one optional, or the whole \": MIN..MAX\" left off
+  --date     \"Label: FORMAT\"          as --text, taking a date, a time or both written in FORMAT,
+                                      which the field's header shows: YYYY-MM-DD (also when
+                                      \": FORMAT\" is left off), DD/MM/YY, HH:MM… — YYYY or YY,
+                                      MM, DD, HH, MM (minutes, after HH or before SS), SS
+  --secret   \"Label\"                  as --text, drawn as one • per character
 
-Keys: ↑/↓ move · space picks · ←/→ step a stepper · enter next/submit · esc cancels (exit 1, no output)";
+Keys: ↑/↓ move · space picks · ←/→ step a stepper · enter next/submit · esc, or ctrl+c twice,
+cancels (exit 1, no output)";
 
 /// Whether `check` succeeds as a shell command. Output is discarded — a predicate answers with
 /// its status, and an installer-detection one-liner's chatter is not this form's business.

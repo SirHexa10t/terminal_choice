@@ -3,7 +3,7 @@
 //! entire key-handling truth — all pure. [`run`] is the only thing that touches a terminal, and
 //! it is a dozen lines of loop around them.
 
-use crate::{Form, Item};
+use crate::{Choice, Form, Item};
 use console::{Key, Term};
 
 /// How a run ended: with the answers meant, or abandoned (whatever was half-filled stays in the
@@ -12,6 +12,50 @@ use console::{Key, Term};
 pub enum Outcome {
     Submitted,
     Cancelled,
+}
+
+/// A key that cancels only when pressed twice in a row.
+///
+/// Once is too easy to press by mistake. Ctrl+C is a terminal user's reflex for "stop", and Esc is
+/// also how a search is left, so one press too many would throw away every answer given. The
+/// first press puts a line under the form saying what a second would do. Any other key, or two
+/// seconds without one, takes it back.
+///
+/// Ctrl+C is one everywhere, Esc only on a [`Form::searchable`] form. Elsewhere Esc means nothing
+/// else, and one press cancels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelKey {
+    CtrlC,
+    Esc,
+}
+
+impl CancelKey {
+    /// Whether one press cancels `form`, no second asked for: Esc's, on a form that is not
+    /// searchable — Esc means nothing else there.
+    pub(crate) fn once_cancels(self, form: &Form) -> bool {
+        self == Self::Esc && !form.searchable
+    }
+
+    /// The line drawn in place of the keys line while this key waits for its second press.
+    pub(crate) const fn again(self) -> &'static str {
+        match self {
+            Self::CtrlC => "press ctrl+c again to cancel",
+            Self::Esc => "press esc again to cancel",
+        }
+    }
+}
+
+/// How long a cancel key's first press waits for the second — see [`CancelKey`].
+///
+/// Long enough to read the five words that say what the first press did and press the key again.
+/// At an adult's average silent-reading pace, about four words a second, reading takes about one
+/// and a quarter seconds. Short enough that a press much later counts as a new first press.
+pub(crate) const CANCEL_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// When the first press `armed` stops waiting for its second: [`CANCEL_WINDOW`] from now, or
+/// never, when nothing is armed. What both run loops hand [`_await_input`] after each key.
+pub(crate) fn _armed_until(armed: Option<CancelKey>) -> Option<std::time::Instant> {
+    armed.map(|_| std::time::Instant::now() + CANCEL_WINDOW)
 }
 
 /// One interactive row — what the focus can rest on. Comments have no representation here,
@@ -33,11 +77,17 @@ pub(crate) enum Focus {
     /// Tick-box `at` of the filter block — see [`Form::filters`]. Above every item, because it
     /// governs all of them.
     Filter { at: usize },
+    /// The search line, while it is open — see [`Form::search`]. Above everything, the filter block
+    /// included: it is where `/` takes the cursor, and the top is where a reader looks for it.
+    Search,
     /// The text field at `item`.
     Text { item: usize },
     /// The stepper at `item`. Only one with a value to step to has a row: a stepper of a single
     /// value is drawn, but is no more a stop than a locked option is.
     Stepper { item: usize },
+    /// Row `row` of the rows item at `item` — see [`Item::Rows`]. An item with no rows has row 0
+    /// all the same: the blank it is drawn with.
+    Row { item: usize, row: usize },
     /// The final `[ Submit ]` row.
     Submit,
 }
@@ -137,8 +187,9 @@ fn _fold_stop(form: &Form, item: usize, slot: usize) -> Option<Focus> {
 
 /// The focusable rows of `form`, in display order, always ending with Submit.
 pub(crate) fn focusables(form: &Form) -> Vec<Focus> {
+    let search = form.search.is_some().then_some(Focus::Search);
     let mut rows: Vec<Focus> =
-        (0..form.filter_boxes().count()).map(|at| Focus::Filter { at }).collect();
+        search.into_iter().chain((0..form.filter_boxes().count()).map(|at| Focus::Filter { at })).collect();
     for (index, item) in form.items.iter().enumerate() {
         match item {
             Item::Comment(_) => {}
@@ -166,6 +217,9 @@ pub(crate) fn focusables(form: &Form) -> Vec<Focus> {
                 rows.push(Focus::Stepper { item: index });
             }
             Item::Stepper { .. } => {}
+            Item::Rows { rows: written, .. } => {
+                rows.extend((0..written.len().max(1)).map(|row| Focus::Row { item: index, row }));
+            }
             // Row-major, so the flat order reads the way the table does — and so stepping one
             // place left or right lands in the neighbouring live column of the same row.
             //
@@ -203,7 +257,7 @@ pub(crate) enum Action {
     Ignored,
     /// The Submit row was confirmed.
     Submit,
-    /// Esc — leave everything as it stands and report [`Outcome::Cancelled`].
+    /// Esc or Ctrl+C — leave everything as it stands and report [`Outcome::Cancelled`].
     Cancel,
 }
 
@@ -211,14 +265,20 @@ pub(crate) enum Action {
 /// - ↑/↓ move focus over the interactive rows, wrapping; comments are never visited.
 /// - Space toggles a checkbox or picks a radio — except in a text field, where it types.
 /// - ←/→ step a stepper's value back and on, round from either end; Space steps it on.
-/// - Printable keys type into the focused text field — those its [`crate::Accepts`] takes;
-///   Backspace erases.
+/// - In a text field, the keys a line of text is edited with, before any other meaning they have:
+///   printable keys type at the caret — those its [`crate::Accepts`] takes — Backspace and Del
+///   erase either side of it, ←/→ move it, Ctrl+←/→ a word at a time, Home and End (Ctrl+A and
+///   Ctrl+E) to either end. See [`_edit`].
+/// - On a row of a rows item, the same, and the keys that shape the list: Ctrl+N opens a row
+///   below, Ctrl+D deletes the row, Alt+↑/↓ move it, Ctrl+Z takes back the latest of those or of
+///   a row's typing. See [`_on_row`].
 /// - Enter confirms Submit, and elsewhere hops to the next row (fill, Enter, fill, Enter…).
 /// - Ctrl+A ticks every checkbox in the form; when all are already ticked, it unticks them
 ///   all. One key for both directions, because a classic terminal sends the identical byte
 ///   for Ctrl+A and Ctrl+Shift+A — they cannot be told apart. (`console` maps that byte to
 ///   `Key::Home`, so the physical Home key does the same, harmlessly.) Radios and text fields
-///   are untouched: "all" is only a meaningful answer for choose-many.
+///   are untouched: "all" is only a meaningful answer for choose-many. In a line of text — a
+///   text field, a row, the search line — it is Home, and takes the caret to the start.
 /// - Ctrl+S submits from anywhere — unless an objection stands, in which case it does nothing,
 ///   exactly as Enter on a blocked Submit does. Arrives as [`CTRL_S`]: `console` leaves control
 ///   bytes it has no name for as `Key::Char`, and raw mode has cleared the flow-control meaning
@@ -229,11 +289,95 @@ pub(crate) enum Action {
 ///   closing line is drawn and skipped — with Tab folding from inside, a stop there had no job.
 ///   Tab does nothing outside a section, or in a form that does not fold. It used to be another
 ///   ↓; a grid already walks rows with ↓, and folding needed a key that works from INSIDE a block.
-/// - Esc cancels.
+/// - Esc cancels, and so does Ctrl+C pressed twice in a row — Esc too, on a searchable form: see
+///   [`CancelKey`]. The first press is kept in [`Form::cancelling`] until the next key, whatever
+///   it is: the same key again cancels, and any other does what it does and takes it back.
 pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key) -> Action {
-    let editing_text = matches!(rows[*focus], Focus::Text { .. });
+    // Before any row's own keys, so no field can swallow one — and taken back by every key, so a
+    // second press counts only straight after the first.
+    let armed = form.cancelling.take();
+    match _cancel_key(rows[*focus], &key) {
+        Some(pressed) if armed == Some(pressed) || pressed.once_cancels(form) => Action::Cancel,
+        Some(pressed) => {
+            form.cancelling = Some(pressed);
+            Action::Redraw
+        }
+        None => {
+            let from = rows[*focus];
+            let action = _act(form, rows, focus, key);
+            // The list as the key found it: a key that changed which rows there are has already
+            // seen to the caret, and leaves none here to carry.
+            if let Some(&to) = rows.get(*focus) {
+                _carry_caret(form, from, to);
+            }
+            match action {
+                // A key that changes nothing still ends the wait, and its line has to come off.
+                Action::Ignored if armed.is_some() => Action::Redraw,
+                action => action,
+            }
+        }
+    }
+}
+
+/// The caret of a rows item's row, as the cursor goes from `from` to `to`: on to the row above or
+/// below at the same column — as near as that row's length allows, which is no nearer than its
+/// end — and forgotten anywhere else. A row keeps no caret once left, unlike a text field: in a
+/// list, the row the cursor arrives at is what the caret is about, not where it was in another.
+fn _carry_caret(form: &mut Form, from: Focus, to: Focus) {
+    let Focus::Row { item, row } = from else { return };
+    if to == from {
+        return;
+    }
+    // At its end, the caret has no entry, and lands at the end of the next row too.
+    let Some(back) = form.carets.remove(&(item, row)) else { return };
+    let Focus::Row { item: next_item, row: next } = to else { return };
+    let Item::Rows { rows, .. } = &form.items[item] else { return };
+    if next_item != item {
+        return;
+    }
+    let column = rows.get(row).map_or(0, |text| text.chars().count().saturating_sub(back));
+    let length = rows.get(next).map_or(0, |text| text.chars().count());
+    if length > column {
+        form.carets.insert((item, next), length - column);
+    }
+}
+
+/// Which [`CancelKey`] `key` is, pressed at `at`, if it is one there: Ctrl+C everywhere, and Esc
+/// everywhere but the search line, where it takes the search back instead.
+fn _cancel_key(at: Focus, key: &Key) -> Option<CancelKey> {
     match key {
-        Key::Escape => return Action::Cancel,
+        Key::CtrlC => Some(CancelKey::CtrlC),
+        Key::Escape if at != Focus::Search => Some(CancelKey::Esc),
+        _ => None,
+    }
+}
+
+/// What `key` does at `focus` — [`apply`], for every key but the cancel keys, which it settles
+/// first.
+fn _act(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key) -> Action {
+    // First, because ←/→, Home and Space all mean something else everywhere else. A key a line of
+    // text has no use for — ↑/↓, Enter, Tab, Ctrl+S — goes on to mean what it means on any row.
+    if let Focus::Text { item } = rows[*focus] {
+        if let Some(changed) = _edit_field(form, item, &key) {
+            return match changed {
+                true => Action::Redraw,
+                // Refused, or nowhere to go: the field never holds what it can't take, and is
+                // not repainted for a key that did nothing.
+                false => Action::Ignored,
+            };
+        }
+    }
+    if let Focus::Row { item, row } = rows[*focus] {
+        if let Some(action) = _on_row(form, focus, item, row, &key) {
+            return action;
+        }
+    }
+    if rows[*focus] == Focus::Search {
+        if let Some(action) = _on_search_line(form, rows, focus, &key) {
+            return action;
+        }
+    }
+    match key {
         // Ctrl+A on a classic terminal (and the Home key). Toggle: all on, unless already all
         // on — then all off. Only checkbox groups; there is no "all" for radios or text.
         Key::Home => {
@@ -320,9 +464,12 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
                         None => return Action::Ignored, // loose rows above the first heading
                     }
                 }
-                Focus::Filter { .. } | Focus::Text { .. } | Focus::Stepper { .. } | Focus::Submit => {
-                    return Action::Ignored
-                }
+                Focus::Filter { .. }
+                | Focus::Search
+                | Focus::Text { .. }
+                | Focus::Stepper { .. }
+                | Focus::Row { .. }
+                | Focus::Submit => return Action::Ignored,
             };
             let shut = !form.collapsed.remove(&(item, slot));
             if shut {
@@ -348,7 +495,7 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
             Focus::Submit => return Action::Submit,
             _ => *focus = (*focus + 1) % rows.len(),
         },
-        Key::Char(' ') if !editing_text => {
+        Key::Char(' ') => {
             // A filter box ticks and unticks like any other — what differs is that it changes
             // which OTHER rows exist, so the cursor is re-found afterwards by identity.
             if let Focus::Filter { at } = rows[*focus] {
@@ -439,30 +586,257 @@ pub(crate) fn apply(form: &mut Form, rows: &[Focus], focus: &mut usize, key: Key
                 _settle_subs(form, item, option);
             }
         }
-        Key::Char(typed) => match rows[*focus] {
-            Focus::Text { item } => {
-                if let Item::Text { value, accepts, .. } = &mut form.items[item] {
-                    // Refused as typed, and so not repainted: the field never holds what it
-                    // can't take.
-                    let Some(typed) = accepts.typed(value, typed) else { return Action::Ignored };
-                    value.push(typed);
-                }
-            }
-            _ => return Action::Ignored, // a letter over a checkbox means nothing
-        },
-        Key::Backspace => match rows[*focus] {
-            Focus::Text { item } => {
-                if let Item::Text { value, .. } = &mut form.items[item] {
-                    value.pop();
-                }
-            }
-            _ => return Action::Ignored,
-        },
+        // The search line's key, on a form that has one. Reached only where a letter means
+        // nothing else: a text field and the line itself have already typed it.
+        Key::Char('/') if form.searchable => {
+            form.search.get_or_insert_with(String::new);
+            *focus = 0; // the line is the first row, once open — see `focusables`
+        }
+        // Typing reaches a text field before this match does; anywhere else it is nothing.
+        Key::Char(_) => return Action::Ignored, // a letter over a checkbox means nothing
         // Everything else a terminal can emit — unknown escape sequences, focus events, keys
         // this form has no meaning for. Changing nothing must also REPAINT nothing.
         _ => return Action::Ignored,
     }
     Action::Redraw
+}
+
+/// One key's edit of the text field at `item` — see [`_edit`] — its caret kept in
+/// [`Form::carets`], with an entry only while it stands anywhere but the end: a field only ever
+/// typed into at its end leaves no trace there.
+fn _edit_field(form: &mut Form, item: usize, key: &Key) -> Option<bool> {
+    let Item::Text { value, accepts, .. } = &mut form.items[item] else { return None };
+    let mut back = form.carets.get(&(item, 0)).copied().unwrap_or(0);
+    let edited = _edit(value, &mut back, accepts, key);
+    match back {
+        0 => form.carets.remove(&(item, 0)),
+        _ => form.carets.insert((item, 0), back),
+    };
+    edited
+}
+
+/// A key on row `row` of the rows item at `item`: what a line of text does with it (see
+/// [`_edit`]), and the keys that shape the list. Ctrl+N opens a blank row below and moves to it;
+/// Ctrl+D deletes the row, the cursor staying where it was — on the row that took its place; Alt+↑
+/// and Alt+↓ move the row past its neighbour, the cursor going with it; Ctrl+Z takes back the
+/// latest step in this item (see [`_undo`]). `None` for a key that means nothing here, which goes
+/// on to mean what it means on any row: ↑/↓ move between rows as between any two.
+///
+/// Every step is recorded in [`Form::undo`] as the rows before it. Typing in a row joins the step
+/// already open for that row, so a row's edit is one step however many keys it took. Alt+↑/↓ take
+/// the caret along with the row; any other step that changes the rows puts it back at the end.
+fn _on_row(form: &mut Form, focus: &mut usize, item: usize, row: usize, key: &Key) -> Option<Action> {
+    if matches!(key, Key::Char(CTRL_Z)) {
+        return Some(_undo(form, focus, item));
+    }
+    let Item::Rows { rows, .. } = &mut form.items[item] else { return None };
+    if rows.is_empty() {
+        rows.push(String::new()); // the blank it is drawn with, made real
+    }
+    let before = rows.clone();
+    let land = match key {
+        Key::Char(CTRL_N) => {
+            rows.insert(row + 1, String::new());
+            row + 1
+        }
+        Key::Char(CTRL_D) => {
+            rows.remove(row);
+            if rows.is_empty() {
+                rows.push(String::new());
+            }
+            row.min(rows.len() - 1)
+        }
+        Key::UnknownEscSeq(seq) if ALT_UP.iter().any(|sent| _is(seq, sent)) => match row {
+            0 => return Some(Action::Ignored),
+            _ => {
+                rows.swap(row, row - 1);
+                row - 1
+            }
+        },
+        Key::UnknownEscSeq(seq) if ALT_DOWN.iter().any(|sent| _is(seq, sent)) => {
+            match row + 1 < rows.len() {
+                false => return Some(Action::Ignored),
+                true => {
+                    rows.swap(row, row + 1);
+                    row + 1
+                }
+            }
+        }
+        _ => {
+            let mut back = form.carets.get(&(item, row)).copied().unwrap_or(0);
+            let changed = _edit(&mut rows[row], &mut back, &crate::Accepts::Anything, key)?;
+            match back {
+                0 => form.carets.remove(&(item, row)),
+                _ => form.carets.insert((item, row), back),
+            };
+            let open = form
+                .undo
+                .last()
+                .is_some_and(|last| last.item == item && last.typing && last.row == row);
+            if rows[row] != before[row] && !open {
+                form.undo.push(crate::Undo { item, rows: before, row, typing: true });
+            }
+            return Some(if changed { Action::Redraw } else { Action::Ignored });
+        }
+    };
+    form.undo.push(crate::Undo { item, rows: before, row, typing: false });
+    // The row a caret stood in is the one Alt+↑/↓ moved, and only it: the caret goes with it.
+    let moved = match key {
+        Key::UnknownEscSeq(_) => form.carets.remove(&(item, row)),
+        _ => None,
+    };
+    form.carets.retain(|&(at, _), _| at != item);
+    if let Some(back) = moved {
+        form.carets.insert((item, land), back);
+    }
+    *focus = _found(form, Focus::Row { item, row: land }, *focus);
+    Some(Action::Redraw)
+}
+
+/// Ctrl+Z in the rows item at `item`: its latest step taken back — the rows as they stood before
+/// it, every caret back at its row's end, the cursor on the row the step was taken on. Steps in
+/// other items stay, to be taken back from there. Nothing to take back, nothing done.
+fn _undo(form: &mut Form, focus: &mut usize, item: usize) -> Action {
+    let Some(latest) = form.undo.iter().rposition(|step| step.item == item) else {
+        return Action::Ignored;
+    };
+    let step = form.undo.remove(latest);
+    let Item::Rows { rows, .. } = &mut form.items[item] else { return Action::Ignored };
+    let land = step.row.min(step.rows.len().saturating_sub(1));
+    *rows = step.rows;
+    form.carets.retain(|&(at, _), _| at != item);
+    *focus = _found(form, Focus::Row { item, row: land }, *focus);
+    Action::Redraw
+}
+
+/// Where `row` is among the rows `form` has now, re-found by identity after a change that added or
+/// took rows away — or `otherwise`, should it be gone.
+fn _found(form: &Form, row: Focus, otherwise: usize) -> usize {
+    focusables(form).iter().position(|at| *at == row).unwrap_or(otherwise)
+}
+
+/// A key on the search line: what a line of text does with it (see [`_edit`]), and three keys of
+/// its own. Esc shuts the line, and takes its words with it — the one row where Esc does not
+/// cancel the form, since what a reader on the search line wants gone is the search. ↓ and Enter
+/// go on to the list, and ↑ round to Submit; a line left blank shuts behind the cursor, having
+/// nothing to stay open for. `None` for any other key, which goes on to mean what it means on any
+/// row: Ctrl+S submits from here as from anywhere.
+fn _on_search_line(form: &mut Form, rows: &[Focus], focus: &mut usize, key: &Key) -> Option<Action> {
+    let shut = |form: &mut Form| {
+        form.search = None;
+        form.carets.remove(&Form::SEARCH_LINE);
+    };
+    match key {
+        Key::Escape => {
+            shut(form);
+            *focus = 0;
+            Some(Action::Redraw)
+        }
+        Key::ArrowDown | Key::ArrowUp | Key::Enter => {
+            let step = if *key == Key::ArrowUp { rows.len() - 1 } else { 1 };
+            let next = rows[(*focus + step) % rows.len()];
+            if form.search_words().is_empty() {
+                shut(form);
+            }
+            // Re-found by identity: shutting the line took a row from the top of the list.
+            *focus = focusables(form).iter().position(|row| *row == next).unwrap_or(0);
+            Some(Action::Redraw)
+        }
+        _ => {
+            let words = form.search.get_or_insert_with(String::new);
+            let mut back = form.carets.get(&Form::SEARCH_LINE).copied().unwrap_or(0);
+            let edited = _edit(words, &mut back, &crate::Accepts::Anything, key)?;
+            match back {
+                0 => form.carets.remove(&Form::SEARCH_LINE),
+                _ => form.carets.insert(Form::SEARCH_LINE, back),
+            };
+            Some(if edited { Action::Redraw } else { Action::Ignored })
+        }
+    }
+}
+
+/// One key's edit of a line of text with a caret in it — what every line a form lets you type in
+/// does with a key: `None` for a key that is not one a line takes, and otherwise whether anything
+/// changed.
+///
+/// `back` is the caret, counted back from the end (see [`Form::carets`]). Printable keys type at
+/// the caret — what `accepts` takes, as it puts it — and Backspace and Del erase either side of
+/// it; ←/→ move it a character, Ctrl+←/→ a word, Home and End to either end. `console` reads
+/// Ctrl+A as Home and Ctrl+E as End, which is what a shell's line editor binds them to anyway.
+///
+/// An edit that would leave the line holding what it could not have been typed into is refused
+/// whole — but only one that BREAKS it: a line handed over already outside the field's rules is
+/// the caller's, and stays editable back inside them.
+fn _edit(line: &mut String, back: &mut usize, accepts: &crate::Accepts, key: &Key) -> Option<bool> {
+    let mut chars: Vec<char> = line.chars().collect();
+    let at = chars.len() - (*back).min(chars.len());
+    let caret = match key {
+        Key::ArrowLeft => at.saturating_sub(1),
+        Key::ArrowRight => (at + 1).min(chars.len()),
+        Key::Home => 0,
+        Key::End => chars.len(),
+        // A secret's words are not drawn, and a caret stopping at each one's edge would draw
+        // where they break; Ctrl+←/→ go to its ends instead.
+        Key::UnknownEscSeq(seq) if _is(seq, CTRL_LEFT) => match accepts {
+            crate::Accepts::Secret => 0,
+            _ => _word(&chars, at, false),
+        },
+        Key::UnknownEscSeq(seq) if _is(seq, CTRL_RIGHT) => match accepts {
+            crate::Accepts::Secret => chars.len(),
+            _ => _word(&chars, at, true),
+        },
+        // A control character is a key with no name of its own, and may mean something to the
+        // form (Ctrl+S). `typed` refuses them all, so taking one here would only swallow it.
+        Key::Char(typed) if !typed.is_control() => {
+            let before: String = chars[..at].iter().collect();
+            let Some(typed) = accepts.typed(&before, *typed) else { return Some(false) };
+            chars.insert(at, typed);
+            at + 1
+        }
+        Key::Backspace if at > 0 => {
+            chars.remove(at - 1);
+            at - 1
+        }
+        Key::Del if at < chars.len() => {
+            chars.remove(at);
+            at
+        }
+        Key::Backspace | Key::Del => return Some(false), // nothing on that side to erase
+        _ => return None,
+    };
+    let edited: String = chars.iter().collect();
+    if edited != *line && accepts.holds(line) && !accepts.holds(&edited) {
+        return Some(false);
+    }
+    let changed = edited != *line || caret != at;
+    *back = chars.len() - caret;
+    *line = edited;
+    Some(changed)
+}
+
+/// Where Ctrl+← (`forward` false) or Ctrl+→ takes the caret from `at`: over any gap between words,
+/// then over a word — to the start of the word it was in or after, or the end of the one it was in
+/// or before, as a shell's line editor does. A word is a run of letters and digits.
+fn _word(chars: &[char], at: usize, forward: bool) -> usize {
+    let word = |c: &&char| c.is_alphanumeric();
+    match forward {
+        true => {
+            let gap = chars[at..].iter().take_while(|c| !word(c)).count();
+            at + gap + chars[at + gap..].iter().take_while(word).count()
+        }
+        false => {
+            let gap = chars[..at].iter().rev().take_while(|c| !word(c)).count();
+            at - gap - chars[..at - gap].iter().rev().take_while(word).count()
+        }
+    }
+}
+
+/// `line` split at a caret `back` characters from its end — at its start when `back` is more
+/// than there is.
+fn _at_caret(line: &str, back: usize) -> (&str, &str) {
+    let count = line.chars().count();
+    let at = line.char_indices().nth(count - back.min(count)).map_or(line.len(), |(at, _)| at);
+    line.split_at(at)
 }
 
 /// Step the stepper at `item` to its next value — or, not `on`, its previous — round from either
@@ -503,6 +877,32 @@ const COALESCE: usize = 128;
 /// SWALLOWED. They end the run, and a run that ended is not waiting for a tidier moment.
 fn _coalesce(action: &Action, pending: bool, drained: usize) -> bool {
     matches!(action, Action::Redraw) && pending && drained < COALESCE
+}
+
+/// What the run loop does with `action`, the latest key's in a burst: `None` reads on, `Some` ends
+/// the burst with that action. `deferred` says whether a key before it in the burst put its
+/// repaint off, and is kept up to date here; `pending` and `drained` are as for [`_coalesce`].
+///
+/// A key that changed nothing never painted anything anyway; a key that did, with more input
+/// already queued behind it, paints once for the whole burst. This is what stops a held arrow key
+/// from queueing a full render each — and a wheel spin, which sends one report per notch.
+///
+/// But a key that changed nothing still owes the repaint a key before it put off. Reading on past
+/// it, as this loop once did, waited for the next key with that repaint unpaid: a paste into a
+/// file-name field that ended on a refused character showed none of what it typed.
+fn _ends_burst(action: Action, deferred: &mut bool, pending: bool, drained: usize) -> Option<Action> {
+    let action = match action {
+        Action::Ignored if *deferred => Action::Redraw,
+        action => action,
+    };
+    match action {
+        Action::Ignored => None,
+        action if _coalesce(&action, pending, drained) => {
+            *deferred = true;
+            None
+        }
+        action => Some(action),
+    }
 }
 
 /// Style `val` for the stream the form actually draws on.
@@ -793,7 +1193,7 @@ impl Drop for MouseCapture {
 /// the viewport keeps every invariant the keys already hold — the row under the cursor is always
 /// on screen, and Space acts on what is highlighted — at the cost that a wheel cannot look at the
 /// top of a long form while the cursor stays at the bottom. That is the keyboard's rule too.
-const WHEEL_STEP: usize = 3;
+pub(crate) const WHEEL_STEP: usize = 3;
 
 /// The cursor's row after a wheel notch: three rows on, stopping at the ends rather than wrapping.
 ///
@@ -812,17 +1212,22 @@ fn _is_mouse_report(seq: &[char]) -> bool {
     seq.len() >= 2 && seq[0] == '[' && seq[1] == '<'
 }
 
-/// The rest of a mouse report `console` did not read, appended to the part it did.
+/// An escape sequence `console` read only the start of, made whole: the rest of it drained from
+/// the terminal and appended to the part it did read.
 ///
-/// `console` reads at most three characters after an escape it does not recognise, and a report
-/// is longer — `<65;12;7M` — so the tail is still in the terminal's buffer, one character per
-/// byte, and would arrive as ordinary keystrokes: junk over a checkbox, TYPED into a text field.
-/// This drains it up to the `M`/`m` that ends every report, without blocking: a report cut short
-/// by a slow terminal is dropped rather than waited for.
-fn _finish_mouse_report(fd: std::os::fd::RawFd, seq: &[char]) -> String {
-    let mut report: String = seq.iter().skip(2).collect();
-    // Longer than any report: three numbers of at most five digits, two separators, one letter.
-    while report.len() < 24 && !report.ends_with(['M', 'm']) && _input_pending(fd) {
+/// `console` names the keys it knows and reads at most three characters after an escape it does
+/// not recognise, so the tail of a longer sequence is still in the terminal's buffer, one
+/// character per byte, and would arrive as ordinary keystrokes: junk over a checkbox, TYPED into
+/// a text field — a mouse report its numbers, Alt+↑ (`ESC [1;3A`) `3A`, F1 (`ESC OP`) `P`. Drained
+/// here up to where [`_escape_ended`] says the sequence ends, so a key the form has no use for is
+/// ignored whole, and one it has — a wheel turn, Ctrl+← — is read whole.
+///
+/// Without blocking: a sequence's bytes arrive together, so what is not already waiting is no part
+/// of it, and a sequence cut short by a slow terminal is dropped rather than waited for.
+pub(crate) fn _finish_escape(fd: std::os::fd::RawFd, mut seq: Vec<char>) -> Vec<char> {
+    // Longer than any sequence a key sends, and than any mouse report: `[<`, three numbers of at
+    // most five digits, two separators and a letter.
+    while seq.len() < 32 && !_escape_ended(&seq) && _input_pending(fd) {
         let mut byte = 0u8;
         // SAFETY: reads one byte into a local the call cannot outlive, from the terminal this
         // form already polls and reads through `console`.
@@ -830,16 +1235,36 @@ fn _finish_mouse_report(fd: std::os::fd::RawFd, seq: &[char]) -> String {
         if got != 1 {
             break;
         }
-        report.push(char::from(byte));
+        seq.push(char::from(byte));
     }
-    report
+    seq
+}
+
+/// Whether `seq` — what followed an escape — is a whole sequence yet:
+/// - `[` opens a control sequence, which ends at its first character from `@` to `~` — the
+///   digits, `;` and `<` before it are its parameters;
+/// - `O` opens a function key's, which is one character more;
+/// - an escape opens a sequence after it: Alt with an arrow, on terminals that send it so;
+/// - anything else after an escape is a whole key already: Alt with a letter.
+fn _escape_ended(seq: &[char]) -> bool {
+    match seq {
+        ['[', rest @ ..] => rest.last().is_some_and(|last| ('@'..='~').contains(last)),
+        ['O'] => false,
+        ['\u{1b}', rest @ ..] => !rest.is_empty() && _escape_ended(rest),
+        _ => true,
+    }
 }
 
 /// Which way a wheel report turned — `Some(true)` down, `Some(false)` up — or `None` for a report
-/// that is not a wheel turn at all: a click, a release, a report cut short.
+/// that is not a wheel turn at all: a click, a release, a report cut short. Asked of a whole escape
+/// sequence (see [`_finish_escape`]), so anything that is not a mouse report is `None` too.
 ///
 /// The button code is the first number: 64 up and 65 down in every terminal that speaks SGR.
-fn _wheel_direction(report: &str) -> Option<bool> {
+pub(crate) fn _wheel_direction(seq: &[char]) -> Option<bool> {
+    if !_is_mouse_report(seq) {
+        return None;
+    }
+    let report: String = seq[2..].iter().collect();
     if !report.ends_with(['M', 'm']) {
         return None;
     }
@@ -850,21 +1275,44 @@ fn _wheel_direction(report: &str) -> Option<bool> {
     }
 }
 
-/// Sleep until the terminal has input (or is gone). `Ok(true)`: a key is waiting, and
-/// `Term::read_key` will return without ever reaching its zero-timeout polling. `Ok(false)`:
-/// hangup — the terminal went away, which a caller should read as cancellation rather than
-/// spin on (a hung-up fd stays "ready" forever without ever having input).
+/// What [`_await_input`] woke for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Woke {
+    /// A key is waiting, and `Term::read_key_raw` will return without ever reaching its
+    /// zero-timeout polling.
+    Key,
+    /// Hangup: the terminal went away, which a caller should read as cancellation rather than
+    /// spin on (a hung-up fd stays "ready" forever without ever having input).
+    Gone,
+    /// The deadline passed with no key.
+    Deadline,
+}
+
+/// Sleep until the terminal has input, is gone, or `until` passes — `None` for no deadline.
 ///
 /// This is THE idle state of a running form, so it is a plain blocking `poll` owned here —
 /// whether an idle form costs 0% CPU should not depend on a dependency's key-reading internals.
 /// It only works because [`RawMode`] holds the terminal non-canonical: cooked mode releases
 /// bytes to `poll` a full line at a time.
-pub(crate) fn _await_input(fd: std::os::fd::RawFd) -> std::io::Result<bool> {
+pub(crate) fn _await_input(
+    fd: std::os::fd::RawFd,
+    until: Option<std::time::Instant>,
+) -> std::io::Result<Woke> {
     let mut watch = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     loop {
+        // Measured afresh on every pass, so a signal that woke the wait early does not stretch
+        // it. Rounded UP to whole milliseconds: rounded down, the last fraction of one would poll
+        // for nothing, over and over, until it ran out.
+        let timeout = match until {
+            None => -1,
+            Some(until) => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
+            }
+        };
         // SAFETY: `poll` reads and writes only the pollfd handed to it, which lives on this
         // stack frame; a negative timeout blocks until the fd has news.
-        let ready = unsafe { libc::poll(&mut watch, 1, -1) };
+        let ready = unsafe { libc::poll(&mut watch, 1, timeout) };
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -872,11 +1320,14 @@ pub(crate) fn _await_input(fd: std::os::fd::RawFd) -> std::io::Result<bool> {
             }
             return Err(err);
         }
+        if ready == 0 {
+            return Ok(Woke::Deadline);
+        }
         if watch.revents & libc::POLLIN != 0 {
-            return Ok(true);
+            return Ok(Woke::Key);
         }
         if watch.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            return Ok(false);
+            return Ok(Woke::Gone);
         }
     }
 }
@@ -895,7 +1346,7 @@ pub(crate) fn render(
     warnings: &[String],
     opened: &Opened,
 ) -> Vec<String> {
-    compose(form, rows, focus, width, warnings, opened).lines
+    compose(form, rows, focus, width, warnings, &[], opened).lines
 }
 
 /// A drawn form, with the two facts a viewport needs that the lines alone do not say.
@@ -918,12 +1369,16 @@ const FOCUS_ON: &str = "\x1b[7m";
 /// so no line can wrap (a wrapped line would break the redraw arithmetic — the loop clears
 /// exactly as many lines as it printed) — together with where the cursor and the footer are, so
 /// a viewport can choose which of the lines to show. See [`Frame`].
+///
+/// `warnings` are every caution this repaint shows; `raised`, the objections this run's caller
+/// adds to the form's own — see [`run_with_objections`].
 pub(crate) fn compose(
     form: &Form,
     rows: &[Focus],
     focus: usize,
     width: usize,
     warnings: &[String],
+    raised: &[String],
     opened: &Opened,
 ) -> Frame {
     // What is demanded and unsupplied, asked ONCE — `wanted_among` per row against this, where
@@ -932,6 +1387,36 @@ pub(crate) fn compose(
     let mut lines = Vec::new();
     if let Some(title) = &form.title {
         lines.push(_style(title).bold().to_string());
+        lines.push(String::new());
+    }
+    // Content may carry its own colours (a caller highlighting matches). Scrubbed here when
+    // asked; otherwise kept — which obliges the focus style below to survive them: an embedded
+    // reset (`\x1b[0m`) would end the reverse-video mid-row, so every reset re-arms it.
+    let clean = |text: String| match form.scrub_colors {
+        true => console::strip_ansi_codes(&text).into_owned(),
+        false => text,
+    };
+    let mark = |line: String, here: Focus| match rows[focus] == here {
+        true => format!("{FOCUS_ON}▸ {}\x1b[0m", line.replace("\x1b[0m", "\x1b[0m\x1b[7m")),
+        false => format!("  {line}"),
+    };
+    // The search line, while it is open: the words, the caret where it stands, and how many
+    // entries they find — counted folded or not, since a find inside a shut section shows on
+    // screen only as that section's title.
+    if let Some(words) = &form.search {
+        let back = match rows.get(focus) == Some(&Focus::Search) {
+            true => form.carets.get(&Form::SEARCH_LINE).copied().unwrap_or(0),
+            false => 0,
+        };
+        let (before, after) = _at_caret(words, back);
+        let found = match form.search_words().is_empty() {
+            true => String::new(),
+            false => match form.found() {
+                0 => format!("  {}", _style("nothing found").dim()),
+                found => format!("  {}", _style(format!("{found} found")).dim()),
+            },
+        };
+        lines.push(mark(format!("/ {before}▏{after}{found}"), Focus::Search));
         lines.push(String::new());
     }
     // The filter block, above everything it governs. Drawn here rather than as an `Item` on
@@ -963,17 +1448,6 @@ pub(crate) fn compose(
         }
         lines.push(String::new());
     }
-    // Content may carry its own colours (a caller highlighting matches). Scrubbed here when
-    // asked; otherwise kept — which obliges the focus style below to survive them: an embedded
-    // reset (`\x1b[0m`) would end the reverse-video mid-row, so every reset re-arms it.
-    let clean = |text: String| match form.scrub_colors {
-        true => console::strip_ansi_codes(&text).into_owned(),
-        false => text,
-    };
-    let mark = |line: String, here: Focus| match rows[focus] == here {
-        true => format!("{FOCUS_ON}▸ {}\x1b[0m", line.replace("\x1b[0m", "\x1b[0m\x1b[7m")),
-        false => format!("  {line}"),
-    };
     // Aligned forms interleave comments with options into one table, so a comment gets the
     // same lead-in an option's `[x] ` occupies and the columns hold.
     let comment_indent = if form.aligned { "      " } else { "  " };
@@ -1002,6 +1476,11 @@ pub(crate) fn compose(
                 for (option, entry) in options.iter().enumerate() {
                     match form.collapsible {
                         true => lines.extend(_fold_lines(form, index, option, false, rows, focus, &clean)),
+                        // A heading over a section a filter or a search emptied is a heading over
+                        // nothing, and is left out as a folding form's title is — see
+                        // `section_emptied`. Asked only where a heading stands, so the walk stays
+                        // linear.
+                        false if entry.heading.is_some() && form.section_emptied(index, option) => {}
                         false => lines.extend(subtitle(&entry.heading, comment_indent, &clean)),
                     }
                     if form.hidden(index, option) {
@@ -1058,6 +1537,7 @@ pub(crate) fn compose(
                 for (option, entry) in options.iter().enumerate() {
                     match form.collapsible {
                         true => lines.extend(_fold_lines(form, index, option, false, rows, focus, &clean)),
+                        false if entry.heading.is_some() && form.section_emptied(index, option) => {}
                         false => lines.extend(subtitle(&entry.heading, comment_indent, &clean)),
                     }
                     if form.hidden(index, option) {
@@ -1084,9 +1564,30 @@ pub(crate) fn compose(
                     lines.extend(_fold_lines(form, index, option, true, rows, focus, &clean));
                 }
             }
-            Item::Text { label, value, .. } => {
-                let pad = label_pad(index, label);
-                lines.push(mark(format!("{label}:{pad} {value}▏"), Focus::Text { item: index }));
+            Item::Text { label, value, accepts } => {
+                let name = _field_name(label, accepts);
+                let pad = label_pad(index, &name);
+                // The caret where it stands while the cursor is on the field, and otherwise at the
+                // end, where it always used to be drawn — and where typing would add.
+                let here = Focus::Text { item: index };
+                let back = match rows[focus] == here {
+                    true => form.carets.get(&(index, 0)).copied().unwrap_or(0),
+                    false => 0,
+                };
+                // A secret as what it is made of, one `•` a character, and never as what it says —
+                // the caret standing among them as it would among the letters.
+                let shown = match accepts {
+                    crate::Accepts::Secret => "•".repeat(value.chars().count()),
+                    _ => value.clone(),
+                };
+                let (before, after) = _at_caret(&shown, back);
+                // Red while the field objects to what it holds: the line under Submit says what
+                // is wrong, and this says where.
+                let typed = match accepts.objection(value) {
+                    Some(_) => _style(format!("{before}▏{after}")).red().to_string(),
+                    None => format!("{before}▏{after}"),
+                };
+                lines.push(mark(format!("{name}:{pad} {typed}"), here));
             }
             Item::Stepper { label, options, chosen } => {
                 let pad = label_pad(index, label);
@@ -1096,6 +1597,25 @@ pub(crate) fn compose(
                     // Nothing to step to: drawn as what it is, a value that stands.
                     false => _style(format!("  {label}:{pad}   {value}")).dim().to_string(),
                 });
+            }
+            Item::Rows { label, rows: written } => {
+                if !label.is_empty() {
+                    lines.push(format!("{label}:"));
+                }
+                let blank = [String::new()];
+                let shown = if written.is_empty() { &blank[..] } else { &written[..] };
+                for (row, text) in shown.iter().enumerate() {
+                    // The caret as a text field draws it: where it stands while the cursor is
+                    // on the row, at the end on every other — which is also what makes a blank
+                    // row visible at all.
+                    let here = Focus::Row { item: index, row };
+                    let back = match rows[focus] == here {
+                        true => form.carets.get(&(index, row)).copied().unwrap_or(0),
+                        false => 0,
+                    };
+                    let (before, after) = _at_caret(text, back);
+                    lines.push(mark(format!("{before}▏{after}"), here));
+                }
             }
             Item::Grid { label, columns, rows: grid } => {
                 if !label.is_empty() {
@@ -1163,6 +1683,7 @@ pub(crate) fn compose(
                 for (row, entry) in grid.iter().enumerate() {
                     let title = match form.collapsible {
                         true => _fold_lines(form, index, row, false, rows, focus, &clean),
+                        false if entry.heading.is_some() && form.section_emptied(index, row) => Vec::new(),
                         false => subtitle(&entry.heading, "", &clean),
                     };
                     // In a folding grid every open block repeats the column headers under its
@@ -1252,7 +1773,7 @@ pub(crate) fn compose(
     // A blocked Submit is still focusable and still drawn as a button — pressing it is how a
     // user asks what is wrong, and the objections are already on screen under it. Hiding the
     // button would leave them no way to find out and nothing to aim at.
-    let objections = form.objections();
+    let objections: Vec<String> = form.objections().into_iter().chain(raised.iter().cloned()).collect();
     lines.push(match objections.is_empty() {
         true => mark("[ Submit ]".to_string(), Focus::Submit),
         false => mark(_style("[ Submit ]").dim().to_string(), Focus::Submit),
@@ -1285,20 +1806,20 @@ pub(crate) fn compose(
             lines.push(_style(format!("{lead}{text}")).red().to_string());
         }
     }
-    // Only the keys this form answers to: a fold key on a form with nothing to fold would be a
-    // promise the form cannot keep. ←/→ move only along a grid's row or over a fold.
-    let fold = if form.collapsible { " · tab fold/unfold" } else { "" };
-    let grid = form.items.iter().any(|item| matches!(item, Item::Grid { .. }));
-    let moves = if grid || form.collapsible { "↑/↓/←/→ move" } else { "↑/↓ move" };
-    let steps = form.items.iter().any(|item| matches!(item, Item::Stepper { options, .. } if options.len() > 1));
-    let step = if steps { " · ←/→ step ◂ ▸" } else { "" };
-    lines.push(
-        _style(format!(
-            "{moves} · space picks{step} · ctrl+a all/none · ctrl+s submit{fold} · enter next/submit · esc cancels"
-        ))
-        .dim()
-        .to_string(),
-    );
+    // Wrapped rather than cut: the keys at the end of the line are the ones that end the form, and
+    // a narrow terminal used to truncate exactly those away. Broken between two keys, never inside
+    // one, so each line still reads as a list.
+    //
+    // While a cancel key waits for its second press, what that press would do stands in their
+    // place: where the eye goes to find out what a key does, and bold among the dim lines.
+    match form.cancelling {
+        Some(pressed) => lines.push(_style(pressed.again()).bold().to_string()),
+        None => {
+            for keys in _wrap_at(_hints(form, rows.get(focus) == Some(&Focus::Search)), " · ", width) {
+                lines.push(_style(keys).dim().to_string());
+            }
+        }
+    }
     // Found by its own marker rather than tracked through every push, because three places emit
     // focus (a row, a fold title, a grid cell) and one search cannot disagree with itself. It is
     // this crate's escape it is looking for, not a reading of arbitrary text: content is cleaned
@@ -1353,7 +1874,6 @@ pub(crate) fn viewport(frame: &Frame, height: usize, scroll: usize) -> (Vec<Stri
 /// the question it is a footer TO would be invisible.
 const MIN_BODY: usize = 3;
 
-/// Each choice's name width as drawn — the raw material [`_aligned_widths`] turns into columns.
 /// The width each one-line field's label pads to — the widest label among the run of one-line
 /// fields (text fields, steppers) it stands in, so their values line up in a column as a list of
 /// settings reads; 0 for every other item. Anything else between two fields ends the run.
@@ -1361,9 +1881,8 @@ const MIN_BODY: usize = 3;
 /// A field alone pads to its own width, so a lone text field draws exactly as it always has.
 fn _field_widths(form: &Form) -> Vec<usize> {
     let width = |item: &Item| match item {
-        Item::Text { label, .. } | Item::Stepper { label, .. } => {
-            Some(console::measure_text_width(label))
-        }
+        Item::Text { label, accepts, .. } => Some(console::measure_text_width(&_field_name(label, accepts))),
+        Item::Stepper { label, .. } => Some(console::measure_text_width(label)),
         _ => None,
     };
     let mut widths = vec![0; form.items.len()];
@@ -1377,6 +1896,17 @@ fn _field_widths(form: &Form) -> Vec<usize> {
     widths
 }
 
+/// What a text field's line calls it: its label — and for a date, the format it is written in,
+/// `Due (DD/MM/YY)`, which nothing else on the screen would say before the field objects.
+fn _field_name(label: &str, accepts: &crate::Accepts) -> String {
+    match accepts {
+        crate::Accepts::Date { format } if label.is_empty() => format!("({format})"),
+        crate::Accepts::Date { format } => format!("{label} ({format})"),
+        _ => label.to_string(),
+    }
+}
+
+/// Each choice's name width as drawn — the raw material [`_aligned_widths`] turns into columns.
 fn _name_widths(options: &[crate::Choice], clean: &impl Fn(String) -> String) -> Vec<usize> {
     // A comment row has no box and no column to align: its text is as wide as it is, and
     // counting it would push every note in the section past the end of the longest sentence.
@@ -1552,6 +2082,21 @@ fn _notes(form: &mut Form, warn: &mut impl FnMut(&mut Form) -> Vec<String>) -> V
     let mut notes: Vec<String> = form.active_warnings().into_iter().map(String::from).collect();
     notes.extend(supplied);
     notes
+}
+
+/// `action`, unless it submits a form this run's caller objects to — then a repaint, and the form
+/// stays. The caller is asked only then: every other action passes untouched, and `object` is no
+/// cost per key.
+///
+/// A repaint, where Enter on a Submit the form's own objections block is nothing, because this
+/// objection may be news. The form's own are drawn from the form, which the frame on screen
+/// shows. The caller's are asked about the world as it is now, which can have changed since that
+/// frame was drawn: the press that is refused must also show why.
+fn _vetted(action: Action, form: &Form, object: &mut impl FnMut(&Form) -> Vec<String>) -> Action {
+    match action {
+        Action::Submit if !object(form).is_empty() => Action::Redraw,
+        action => action,
+    }
 }
 
 /// How wide a grid box is drawn.
@@ -1781,6 +2326,30 @@ const fn _box(checked: bool, given: bool) -> &'static str {
 /// terminal the same byte is XOFF and freezes output instead.
 const CTRL_S: char = '\u{13}';
 
+/// What Ctrl+← and Ctrl+→ arrive as, after their escape: the arrow's own sequence with a modifier
+/// in it, `5` being Ctrl — `console` names neither, so they come whole from [`_finish_escape`].
+/// The form every terminal speaking xterm's dialect sends, which is near every terminal there is.
+const CTRL_LEFT: &str = "[1;5D";
+const CTRL_RIGHT: &str = "[1;5C";
+
+/// What Alt+↑ and Alt+↓ arrive as, after their escape: the arrow's sequence with the modifier
+/// for Alt (3), or — on terminals that send Alt as an escape of its own — the plain arrow's after
+/// a second escape.
+const ALT_UP: [&str; 2] = ["[1;3A", "\u{1b}[A"];
+const ALT_DOWN: [&str; 2] = ["[1;3B", "\u{1b}[B"];
+
+/// The rows item's keys that `console` has no name for, and leaves as the control characters a
+/// terminal sends: Ctrl+N, Ctrl+D and Ctrl+Z. Raw mode has taken away what a terminal would make
+/// of Ctrl+D (end of input) and Ctrl+Z (suspend), so they reach the form as keys.
+const CTRL_N: char = '\u{e}';
+const CTRL_D: char = '\u{4}';
+const CTRL_Z: char = '\u{1a}';
+
+/// Whether `seq`, a whole escape sequence as [`_finish_escape`] returns one, is `sent`.
+fn _is(seq: &[char], sent: &str) -> bool {
+    seq.iter().copied().eq(sent.chars())
+}
+
 /// The colour of an entry that would ANSWER something currently demanded — see [`Form::unmet`].
 ///
 /// Green for the same reason suggestions are blue: it is the form pointing, not a state the user
@@ -1806,6 +2375,55 @@ fn _preview(form: &Form, focus: Option<&Focus>) -> Option<String> {
     Some(format!("{named}{said}"))
 }
 
+/// The keys `form` answers to, each as the keys line names it.
+///
+/// Only the keys this form answers to: a fold key on a form with nothing to fold would be a
+/// promise the form cannot keep. ←/→ move only along a grid's row or over a fold. Space picks only
+/// where there is a box, a radio or a cell to pick, and Ctrl+A only where there are boxes for
+/// "all" to mean.
+///
+/// Asked of the form's shape, never of what is on screen right now: Ctrl+A reaches into a folded
+/// section as readily as an open one, so a line that dropped it whenever every section was shut
+/// would be wrong about the form, and a line that changed under every fold would be noise.
+///
+/// With one exception, `on_search`, the cursor on the search line: there Esc takes the search
+/// back instead of the whole form, and a line still saying "esc cancels" would make the safe key
+/// look like the dangerous one.
+fn _hints(form: &Form, on_search: bool) -> Vec<&'static str> {
+    let live = |options: &[Choice]| options.iter().any(|entry| entry.enabled && !entry.comment);
+    let boxes =
+        form.items.iter().any(|item| matches!(item, Item::Checkboxes { options, .. } if live(options)));
+    let picks = boxes
+        || form.filter_boxes().next().is_some()
+        || form.items.iter().any(|item| match item {
+            Item::Radio { options, .. } => live(options),
+            Item::Grid { rows, .. } => rows.iter().any(|row| row.cells.iter().any(|cell| cell.enabled)),
+            _ => false,
+        });
+    let grid = form.items.iter().any(|item| matches!(item, Item::Grid { .. }));
+    let steps =
+        form.items.iter().any(|item| matches!(item, Item::Stepper { options, .. } if options.len() > 1));
+    let lists = form.items.iter().any(|item| matches!(item, Item::Rows { .. }));
+    [
+        (true, if grid || form.collapsible { "↑/↓/←/→ move" } else { "↑/↓ move" }),
+        (picks, "space picks"),
+        (steps, "←/→ step ◂ ▸"),
+        (boxes, "ctrl+a all/none"),
+        (lists, "ctrl+n new row"),
+        (lists, "ctrl+d delete row"),
+        (lists, "alt+↑/↓ move row"),
+        (lists, "ctrl+z undo"),
+        (form.searchable, "/ search"),
+        (true, "ctrl+s submit"),
+        (form.collapsible, "tab fold/unfold"),
+        (true, "enter next/submit"),
+        (true, if on_search { "esc clears the search" } else { "esc cancels" }),
+    ]
+    .into_iter()
+    .filter_map(|(applies, hint)| applies.then_some(hint))
+    .collect()
+}
+
 /// `text` broken at spaces into lines of at most `width` display cells. Warnings are prose, and
 /// prose that runs off the edge is a warning nobody reads — every other row here is a label or an
 /// option, short by nature, and truncation serves those fine.
@@ -1814,17 +2432,26 @@ fn _preview(form: &Form, focus: Option<&Focus>) -> Option<String> {
 /// caller's final truncation pass trims it. Empty lines never survive, so a blank warning renders
 /// as nothing at all instead of a red gap.
 fn _wrap(text: &str, width: usize) -> Vec<String> {
+    _wrap_at(text.split_whitespace(), " ", width)
+}
+
+/// `pieces` joined by `glue` into lines of at most `width` display cells, broken only BETWEEN two
+/// pieces: the glue at a break is dropped, so no line starts or ends with it. What [`_wrap`] does
+/// with words and spaces, for any list — the keys line's keys and its ` · `.
+fn _wrap_at<'a>(pieces: impl IntoIterator<Item = &'a str>, glue: &str, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = vec![String::new()];
-    for word in text.split_whitespace() {
+    for piece in pieces {
         let line = lines.last_mut().expect("seeded with one line");
-        let grown = console::measure_text_width(line) + 1 + console::measure_text_width(word);
+        let grown = console::measure_text_width(line)
+            + console::measure_text_width(glue)
+            + console::measure_text_width(piece);
         if !line.is_empty() && grown > width {
-            lines.push(word.to_string());
+            lines.push(piece.to_string());
         } else {
             if !line.is_empty() {
-                line.push(' ');
+                line.push_str(glue);
             }
-            line.push_str(word);
+            line.push_str(piece);
         }
     }
     lines.retain(|line| !line.is_empty());
@@ -1874,7 +2501,42 @@ pub fn run(form: &mut Form) -> std::io::Result<Outcome> {
 /// ```
 pub fn run_with_warnings(
     form: &mut Form,
+    warn: impl FnMut(&mut Form) -> Vec<String>,
+) -> std::io::Result<Outcome> {
+    run_with_objections(form, warn, |_| Vec::new())
+}
+
+/// [`run_with_warnings`], plus a line under Submit for each string `object` returns — and while
+/// there is one, the form will not go: Submit is drawn dim, and Enter on it and Ctrl+S do
+/// nothing, exactly as for the form's own [`Form::objections`], which are shown with them.
+///
+/// For the check only the caller can make — "a topic by that name already exists" — where a
+/// warning would let the answer through, and asking again would lose everything else typed.
+/// Like `warn`, it is asked fresh every repaint with the form as it stands, so an objection shows
+/// the moment its cause does and goes the moment it is put right — from the first frame, if the
+/// form opens wrong. And asked once more at the press that would submit, since the keys folded
+/// into one repaint may have changed the answers after it was drawn.
+///
+/// It takes the form by `&`, where `warn` takes it by `&mut`: an objection judges the answers,
+/// and has no row to restyle. Mark rows from `warn`, which runs first.
+///
+/// ```no_run
+/// # use terminal_choice::{Form, run_with_objections};
+/// let taken = ["groceries", "work"];
+/// let mut form = Form::new().file_name("Topic", "");
+/// run_with_objections(&mut form, |_| Vec::new(), |form| {
+///     match form.text_value("Topic").unwrap_or_default() {
+///         "" => vec!["a topic needs a name".to_string()],
+///         name if taken.contains(&name) => vec![format!("{name} already exists")],
+///         _ => Vec::new(),
+///     }
+/// })?;
+/// # Ok::<(), std::io::Error>(())
+/// ```
+pub fn run_with_objections(
+    form: &mut Form,
     mut warn: impl FnMut(&mut Form) -> Vec<String>,
+    mut object: impl FnMut(&Form) -> Vec<String>,
 ) -> std::io::Result<Outcome> {
     // BUFFERED, and the difference is the whole of the flicker: see `_paint`. Same target and
     // same tty-ness as `Term::stderr()` — only the writes are pooled, until an explicit flush.
@@ -1898,6 +2560,8 @@ pub fn run_with_warnings(
     let _mouse = MouseCapture::engage(&term)?;
     term.hide_cursor()?;
     term.flush()?;
+    // When a cancel key's first press stops waiting for its second — see `CancelKey`.
+    let mut deadline = _armed_until(form.cancelling);
     let outcome = loop {
         // Recomputed per repaint rather than once, because folding a section adds and removes
         // rows: a list taken before the first keypress would go stale the moment one shut.
@@ -1907,10 +2571,14 @@ pub fn run_with_warnings(
         focus = focus.min(rows.len().saturating_sub(1));
         let (rows_tall, width) = term.size();
         let mut drained = 0;
+        // Whether a key of this burst earned a repaint that was put off for the keys behind it.
+        let mut deferred = false;
         // Asked again every repaint, so the cautions — and any emphasis the caller paints on
         // the rows — track the answers as they change.
         let notes = _notes(form, &mut warn);
-        let frame = compose(form, &rows, focus, (width as usize).max(20), &notes, &opened);
+        // After `warn`, which may restyle rows; an objection judges answers, which it can't touch.
+        let raised = object(form);
+        let frame = compose(form, &rows, focus, (width as usize).max(20), &notes, &raised, &opened);
         // One line fewer than the terminal has: a frame that fills it exactly ends with a newline
         // on the last row, which scrolls the screen, and the next repaint's climb back up would
         // land one row low and draw over the wrong lines from then on. Asked every repaint, so a
@@ -1923,46 +2591,55 @@ pub fn run_with_warnings(
         _paint(&term, &shown, on_screen)?;
         on_screen = shown.len();
         let action = loop {
-            match _await_input(fd) {
-                Ok(true) => {}
-                // Hangup, or an unreadable terminal: nobody is there to answer.
-                Ok(false) | Err(_) => break Action::Cancel,
-            }
-            match term.read_key() {
-                // The terminal went away mid-question (hangup, ctrl-d): treat as walking off.
-                Err(_) => break Action::Cancel,
-                // A mouse report, before `apply` sees it as junk: a wheel turn moves the cursor,
-                // anything else (a click, a release) is drained and dropped.
-                Ok(Key::UnknownEscSeq(ref seq)) if _is_mouse_report(seq) => {
-                    let report = _finish_mouse_report(fd, seq);
-                    let Some(down) = _wheel_direction(&report) else { continue };
-                    let live = focusables(form);
-                    focus = _wheel_target(live.len(), focus.min(live.len().saturating_sub(1)), down);
-                    drained += 1;
-                    // A spin sends one report per notch; like a held key, the burst paints once.
-                    if _coalesce(&Action::Redraw, _input_pending(fd), drained) {
-                        continue;
-                    }
+            let key = match _await_input(fd, deadline) {
+                // Raw, so Ctrl+C is a key like any other — pressed twice, it cancels. `read_key`
+                // raises SIGINT for it instead, which ends the process before the guards above
+                // can put the terminal back.
+                Ok(Woke::Key) => match term.read_key_raw() {
+                    // The terminal went away mid-question (hangup, ctrl-d): treat as walking off.
+                    Err(_) => break Action::Cancel,
+                    // Made whole before anything else reads the rest of it as keystrokes.
+                    Ok(Key::UnknownEscSeq(seq)) => Key::UnknownEscSeq(_finish_escape(fd, seq)),
+                    Ok(key) => key,
+                },
+                // A cancel key's first press went unanswered: the line it put up comes off.
+                Ok(Woke::Deadline) => {
+                    form.cancelling = None;
+                    deadline = None;
                     break Action::Redraw;
                 }
-                Ok(key) => {
+                // Hangup, or an unreadable terminal: nobody is there to answer.
+                Ok(Woke::Gone) | Err(_) => break Action::Cancel,
+            };
+            let action = match key {
+                // A mouse report, before `apply` sees it as junk: a wheel turn moves the cursor,
+                // anything else (a click, a release) is dropped.
+                Key::UnknownEscSeq(ref seq) if _is_mouse_report(seq) => match _wheel_direction(seq) {
+                    None => Action::Ignored,
+                    Some(down) => {
+                        let live = focusables(form);
+                        let from = focus.min(live.len().saturating_sub(1));
+                        focus = _wheel_target(live.len(), from, down);
+                        _carry_caret(form, live[from], live[focus]);
+                        Action::Redraw
+                    }
+                },
+                key => {
                     // Taken fresh per KEY, not per frame: while several keys are being folded
                     // into one repaint, any of them may fold a section and change what rows
                     // exist. The list the next key is applied against has to know.
                     let live = focusables(form);
                     focus = focus.min(live.len().saturating_sub(1));
-                    let action = apply(form, &live, &mut focus, key);
-                    drained += 1;
-                    // A key that changed nothing never painted anything anyway; a key that did,
-                    // with more input already queued behind it, paints once for the whole burst.
-                    // This is what stops a held arrow key from queueing a full render each.
-                    if matches!(action, Action::Ignored)
-                        || _coalesce(&action, _input_pending(fd), drained)
-                    {
-                        continue;
-                    }
-                    break action;
+                    let action = _vetted(apply(form, &live, &mut focus, key), form, &mut object);
+                    // `apply` leaves a cancel key armed only at its first press and takes it back
+                    // at the next key, so the wait starts here and ends here.
+                    deadline = _armed_until(form.cancelling);
+                    action
                 }
+            };
+            drained += 1;
+            if let Some(action) = _ends_burst(action, &mut deferred, _input_pending(fd), drained) {
+                break action;
             }
         };
         match action {
@@ -2023,7 +2700,7 @@ mod tests {
     fn a_comment_row_draws_dim_and_boxless_between_its_neighbours() {
         let form = commented();
         let rows = focusables(&form);
-        let frame = compose(&form, &rows, 0, 80, &[], &Opened::of(&form));
+        let frame = compose(&form, &rows, 0, 80, &[], &[], &Opened::of(&form));
         let at = frame.lines.iter().position(|l| l.contains("example.test")).expect("the comment is drawn");
         assert!(!frame.lines[at].contains("[ ]") && !frame.lines[at].contains("[x]"), "{:?}", frame.lines[at]);
         assert!(frame.lines[at - 1].contains("first"), "it sits after the first option: {:?}", frame.lines);
@@ -2064,10 +2741,10 @@ mod tests {
         let Item::Checkboxes { options, .. } = &mut form.items[0] else { panic!() };
         options.insert(0, Choice::comment("# https://example.test/bundle"));
         options[0].heading = Some("A bundle".into());
-        let open = compose(&form, &focusables(&form), 0, 80, &[], &Opened::of(&form));
+        let open = compose(&form, &focusables(&form), 0, 80, &[], &[], &Opened::of(&form));
         assert!(open.lines.iter().any(|l| l.contains("example.test")), "shown while open: {:?}", open.lines);
         let form = form.all_folded();
-        let shut = compose(&form, &focusables(&form), 0, 80, &[], &Opened::of(&form));
+        let shut = compose(&form, &focusables(&form), 0, 80, &[], &[], &Opened::of(&form));
         assert!(!shut.lines.iter().any(|l| l.contains("example.test")), "hidden when shut: {:?}", shut.lines);
         assert!(shut.lines.iter().any(|l| l.contains("A bundle")), "the title still stands: {:?}", shut.lines);
     }
@@ -2099,12 +2776,14 @@ mod tests {
     /// A wheel report is read off its button code, and only a whole report counts.
     #[test]
     fn a_wheel_report_is_read_off_its_button() {
-        assert_eq!(_wheel_direction("65;12;7M"), Some(true), "button 65 is wheel-down");
-        assert_eq!(_wheel_direction("64;1;1M"), Some(false), "button 64 is wheel-up");
-        assert_eq!(_wheel_direction("0;5;5M"), None, "a press is not a wheel turn");
-        assert_eq!(_wheel_direction("0;5;5m"), None, "nor a release");
-        assert_eq!(_wheel_direction("65;12"), None, "a report cut short is dropped");
-        assert_eq!(_wheel_direction(""), None);
+        let wheel = |seq: &str| _wheel_direction(&seq.chars().collect::<Vec<_>>());
+        assert_eq!(wheel("[<65;12;7M"), Some(true), "button 65 is wheel-down");
+        assert_eq!(wheel("[<64;1;1M"), Some(false), "button 64 is wheel-up");
+        assert_eq!(wheel("[<0;5;5M"), None, "a press is not a wheel turn");
+        assert_eq!(wheel("[<0;5;5m"), None, "nor a release");
+        assert_eq!(wheel("[<65;12"), None, "a report cut short is dropped");
+        assert_eq!(wheel("[<"), None);
+        assert_eq!(wheel("[1;5D"), None, "nor is a key's sequence a report");
         assert!(_is_mouse_report(&['[', '<', '6']) && !_is_mouse_report(&['[', 'Z']));
     }
 
@@ -2505,7 +3184,7 @@ mod tests {
         // Clear the one that arrived ticked.
         let Item::Checkboxes { options, .. } = &mut form.items[0] else { panic!() };
         options[0].checked = false;
-        assert_eq!(row(&form, "on"), _style("  [ ] on").red().to_string());
+        assert_eq!(row(&form, "on"), format!("  {}", _style("[ ] on").red()));
 
         // Tick the one that arrived clear: a plain answer, not a reversal.
         let Item::Checkboxes { options, .. } = &mut form.items[0] else { panic!() };
@@ -2536,8 +3215,13 @@ mod tests {
     }
 
     fn drawn(form: &Form) -> Vec<String> {
+        drawn_on(form, focusables(form).len() - 1)
+    }
+
+    /// The lines `form` draws with the cursor on row `focus`, colour aside.
+    fn drawn_on(form: &Form, focus: usize) -> Vec<String> {
         let rows = focusables(form);
-        render(form, &rows, rows.len() - 1, 200, &[], &Opened::of(form))
+        render(form, &rows, focus, 200, &[], &Opened::of(form))
             .iter()
             .map(|line| console::strip_ansi_codes(line).trim_end().to_string())
             .collect()
@@ -2890,7 +3574,7 @@ mod tests {
                 "  ^ --- File managers",
                 "",
                 "▸ [ Submit ]",
-                "↑/↓/←/→ move · space picks · ctrl+a all/none · ctrl+s submit · tab fold/unfold · enter next/submit · esc cancels",
+                "↑/↓/←/→ move · space picks · ctrl+s submit · tab fold/unfold · enter next/submit · esc cancels",
             ]
         );
         // …and without the flag, the table sits flush as it always did.
@@ -2990,7 +3674,7 @@ mod tests {
 
         assert_eq!(
             row(&form, "installed"),
-            _style("  [ ] installed").red().to_string(),
+            format!("  {}", _style("[ ] installed").red()),
             "a fact undone is worth seeing"
         );
         assert_eq!(
@@ -3434,6 +4118,39 @@ mod tests {
         assert!(!_coalesce(&Action::Cancel, true, 0), "and so does cancelling");
     }
 
+    /// A burst that put a repaint off pays it, even when its last key changed nothing — a paste
+    /// into a file-name field that ended on a refused character once showed none of what it typed.
+    /// A burst of keys that changed nothing paints nothing.
+    #[test]
+    fn a_burst_ending_on_a_key_that_changed_nothing_still_paints() {
+        let mut deferred = false;
+        assert_eq!(_ends_burst(Action::Ignored, &mut deferred, false, 1), None, "nothing to paint");
+        assert_eq!(_ends_burst(Action::Redraw, &mut deferred, true, 2), None, "put off");
+        assert!(deferred);
+        assert_eq!(_ends_burst(Action::Ignored, &mut deferred, true, 3), None, "more waiting yet");
+        assert_eq!(_ends_burst(Action::Ignored, &mut deferred, false, 4), Some(Action::Redraw), "paid");
+        assert_eq!(_ends_burst(Action::Submit, &mut false, true, 1), Some(Action::Submit), "never put off");
+    }
+
+    /// The wait for a key ends at its deadline when none comes — not before it, and at once for
+    /// one gone by — and a key already waiting ends it first, deadline or none.
+    #[test]
+    fn the_wait_for_a_key_ends_at_its_deadline() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+        // A socket for the terminal: written to, it has the key waiting at once.
+        let (mut terminal, form_side) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        let fd = form_side.as_raw_fd();
+        let soon = Instant::now() + Duration::from_millis(20);
+        assert_eq!(_await_input(fd, Some(soon)).expect("waited"), Woke::Deadline);
+        assert!(Instant::now() >= soon, "not before it");
+        assert_eq!(_await_input(fd, Some(Instant::now())).expect("waited"), Woke::Deadline, "no wait");
+        terminal.write_all(b"x").expect("written");
+        assert_eq!(_await_input(fd, Some(Instant::now())).expect("waited"), Woke::Key, "the key first");
+        assert_eq!(_await_input(fd, None).expect("waited"), Woke::Key);
+    }
+
     /// Ctrl+A means every box, including the ones currently folded away. The alternative — "all
     /// the boxes you can see" — would make the answer depend on which sections happen to be open,
     /// which is a worse surprise than a hidden box changing.
@@ -3629,19 +4346,18 @@ mod tests {
                 .find(|line| console::strip_ansi_codes(line).contains("git"))
                 .expect("drawn")
         };
-        assert_eq!(
-            git_row(&form),
-            "[■]   ·        ·    git  # version control",
-            "unchanged, unmarked"
-        );
+        let plain = |row: String| console::strip_ansi_codes(&row).into_owned();
+        assert_eq!(plain(git_row(&form)), "[■]   ·        ·    git  # version control");
+        assert!(git_row(&form).starts_with("[■]"), "unchanged, unmarked");
 
         let mut focus = 0;
         apply(&mut form, &rows, &mut focus, Key::Char(' ')); // clear git/apt
+        assert_eq!(plain(git_row(&form)), "[ ]   ·        ·    git  # version control");
         // Asserted against the same styling call, so this holds whether or not colours are
         // enabled here — under NO_COLOR the box is plain and the row is otherwise identical.
-        assert_eq!(
-            git_row(&form),
-            format!("{}   ·        ·    git  # version control", _style("[ ]").red()),
+        // The row's content is compared plain, above: its dots and note are dim either way.
+        assert!(
+            git_row(&form).starts_with(&_style("[ ]").red().to_string()),
             "a cell that arrived ticked and was cleared is marked"
         );
     }
@@ -3711,6 +4427,437 @@ mod tests {
         apply(&mut form, &rows, &mut focus, Key::Backspace);
         apply(&mut form, &rows, &mut focus, Key::Char('é'));
         assert_eq!(form.text_value("Name"), Some("Ada é"), "unicode in, unicode out");
+    }
+
+    /// `keys` pressed in turn on the first text field of `form`, as a run would deliver them.
+    fn edit(form: &mut Form, keys: impl IntoIterator<Item = Key>) {
+        let rows = focusables(form);
+        let mut focus = rows.iter().position(|row| matches!(row, Focus::Text { .. })).expect("a field");
+        for key in keys {
+            apply(form, &rows, &mut focus, key);
+        }
+    }
+
+    /// The keys of `text`, typed.
+    fn typing(text: &str) -> Vec<Key> {
+        text.chars().map(Key::Char).collect()
+    }
+
+    /// A whole escape sequence, as [`_finish_escape`] hands one on: what followed the escape.
+    fn sent(seq: &str) -> Key {
+        Key::UnknownEscSeq(seq.chars().collect())
+    }
+
+    /// A text field is edited at its caret: ←/→ move it a character, Ctrl+←/→ a word, Home and End
+    /// to either end; typing goes in where it stands, Backspace erases before it and Del after it.
+    #[test]
+    fn a_text_field_is_edited_at_its_caret() {
+        let mut form = Form::new().text("Name", "hello world");
+        let name = |form: &Form| form.text_value("Name").map(str::to_owned);
+
+        edit(&mut form, [sent(CTRL_LEFT)].into_iter().chain(typing("big ")));
+        assert_eq!(name(&form).as_deref(), Some("hello big world"), "typed where the caret stood");
+        edit(&mut form, [Key::Home, Key::Char('>'), Key::End, Key::Backspace]);
+        assert_eq!(name(&form).as_deref(), Some(">hello big worl"), "Home types first, End erases last");
+        edit(&mut form, [sent(CTRL_LEFT), sent(CTRL_LEFT), Key::Del]);
+        assert_eq!(name(&form).as_deref(), Some(">hello ig worl"), "two words back, Del after the caret");
+        edit(&mut form, [sent(CTRL_RIGHT), Key::ArrowLeft, Key::Char('x')]);
+        assert_eq!(name(&form).as_deref(), Some(">hello ixg worl"), "to the word's end, one back");
+        edit(&mut form, [Key::ArrowRight, Key::ArrowRight, Key::Backspace]);
+        assert_eq!(name(&form).as_deref(), Some(">hello ixgworl"), "one char at a time");
+    }
+
+    /// Ctrl+←/→ go over the gap between words first, then over a word — to its start going back,
+    /// its end going on — and stop at either end of the line. A word is letters and digits, so
+    /// punctuation is gap.
+    #[test]
+    fn a_word_jump_crosses_the_gap_then_the_word() {
+        let line: Vec<char> = "  foo--bar2  ".chars().collect();
+        let on = |at| _word(&line, at, true);
+        let back = |at| _word(&line, at, false);
+        assert_eq!((on(0), on(5), on(11), on(13)), (5, 11, 13, 13), "to each word's end, then the line's");
+        assert_eq!((back(13), back(7), back(2), back(0)), (7, 2, 0, 0), "to each word's start, then the line's");
+        assert_eq!((on(3), back(4)), (5, 2), "from inside a word, to its own ends");
+        assert_eq!((_word(&[], 0, true), _word(&[], 0, false)), (0, 0), "an empty line has nowhere to go");
+    }
+
+    /// The caret is drawn where it stands on the field under the cursor, and at the end on every
+    /// other field. Each field keeps its own: a field left and come back to has it where it was
+    /// left, and moving it in one field moves it in no other.
+    #[test]
+    fn each_field_keeps_its_own_caret_and_shows_it_while_focused() {
+        let mut form = Form::new().text("First", "abc").text("Second", "xyz");
+        let rows = focusables(&form);
+        let mut focus = 0;
+        let drawn_at = |form: &Form, focus: usize| -> Vec<String> {
+            let lines = render(form, &rows, focus, 200, &[], &Opened::of(form));
+            lines.iter().take(2).map(|line| console::strip_ansi_codes(line).into_owned()).collect()
+        };
+        for key in [Key::ArrowLeft, Key::ArrowLeft, Key::ArrowDown, Key::Char('!')] {
+            apply(&mut form, &rows, &mut focus, key);
+        }
+        assert_eq!(form.text_value("Second"), Some("xyz!"), "Second's caret was at its own end");
+        assert_eq!(drawn_at(&form, focus), ["  First:  abc▏", "▸ Second: xyz!▏"]);
+        apply(&mut form, &rows, &mut focus, Key::ArrowUp);
+        assert_eq!(drawn_at(&form, focus)[0], "▸ First:  a▏bc", "where it was left");
+        apply(&mut form, &rows, &mut focus, Key::Char('-'));
+        assert_eq!(form.text_value("First"), Some("a-bc"));
+    }
+
+    /// A caret moved to the end again leaves no trace on the form: [`Form::carets`] holds only
+    /// carets standing somewhere else, so a field only ever typed into at its end changes nothing
+    /// but its text — and a form compares equal to one that was never moved in.
+    #[test]
+    fn a_caret_back_at_the_end_leaves_no_trace() {
+        let mut form = Form::new().text("Name", "abc");
+        edit(&mut form, [Key::Home]);
+        assert_eq!(form.carets.get(&(0, 0)), Some(&3), "three characters back from the end");
+        edit(&mut form, [Key::End]);
+        assert!(form.carets.is_empty(), "{:?}", form.carets);
+        assert_eq!(form, Form::new().text("Name", "abc"));
+    }
+
+    /// A key that sends a control character — one with no name of its own, Ctrl+N or Ctrl+Z — types
+    /// nothing into a field, and a key a line has no use for passes through it: Ctrl+S submits
+    /// from a field as from anywhere. A whole sequence a field has no use for (Alt+↑, F1) is
+    /// ignored whole.
+    #[test]
+    fn a_field_types_only_text() {
+        let mut form = Form::new().text("Name", "Ada");
+        let rows = focusables(&form);
+        let mut focus = 0;
+        for key in ['\u{e}', '\u{4}', '\u{1a}', '\u{0}', '\u{7}'].map(Key::Char).into_iter().chain([sent("[1;3A"), sent("OP")]) {
+            assert_eq!(apply(&mut form, &rows, &mut focus, key.clone()), Action::Ignored, "{key:?}");
+        }
+        assert_eq!(form.text_value("Name"), Some("Ada"));
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char(CTRL_S)), Action::Submit);
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Enter), Action::Redraw, "Enter: next row");
+    }
+
+    /// Erasing in the middle keeps a file-name field's promise, as typing does: erasing the `a` of
+    /// `a.toml` would leave a hidden file's name, so it is refused. A name handed over already
+    /// breaking the rule is the caller's, and stays editable.
+    #[test]
+    fn erasing_cannot_make_a_file_name_what_it_could_not_be_typed() {
+        let mut form = Form::new().file_name("Name", "a.toml");
+        let rows = focusables(&form);
+        let mut focus = 0;
+        apply(&mut form, &rows, &mut focus, Key::Home);
+        apply(&mut form, &rows, &mut focus, Key::ArrowRight);
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Backspace), Action::Ignored);
+        assert_eq!(form.text_value("Name"), Some("a.toml"), "the dot would lead");
+        apply(&mut form, &rows, &mut focus, Key::Del);
+        apply(&mut form, &rows, &mut focus, Key::Backspace);
+        assert_eq!(form.text_value("Name"), Some("toml"), "with the dot gone first, it may go");
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char('-')), Action::Ignored, "nor typed first");
+
+        let mut handed = Form::new().file_name("Name", ".hidden");
+        edit(&mut handed, typing("x").into_iter().chain([Key::Home, Key::Del]));
+        assert_eq!(handed.text_value("Name"), Some("hiddenx"), "edited back inside the rules");
+    }
+
+    /// A number field refuses the keys no number is typed with, and objects to a whole that is no
+    /// number in its range: the value is drawn red, the objection names the field under the dim
+    /// Submit, and neither Enter on it nor Ctrl+S goes — until the value is put right.
+    #[test]
+    fn a_number_out_of_its_range_is_drawn_red_and_blocks_submit() {
+        let mut form = Form::new().number("Month", "", 1..=12);
+        edit(&mut form, typing("1a-3"));
+        assert_eq!(form.text_value("Month"), Some("13"), "the letter and the minus refused");
+        let rows = focusables(&form);
+        let mut focus = rows.len() - 1;
+        // Unstripped, and built as the drawing builds it, so it asserts under colour on or off.
+        let submit = focus;
+        let field = |form: &Form| render(form, &rows, submit, 200, &[], &Opened::of(form))[0].clone();
+        assert_eq!(field(&form), format!("  Month: {}", _style("13▏").red()));
+        let lines = drawn(&form);
+        assert_eq!(lines[3], "  ✗ Month takes a whole number from 1 to 12", "{lines:#?}");
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Enter), Action::Ignored);
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char(CTRL_S)), Action::Ignored);
+
+        edit(&mut form, [Key::Backspace, Key::Char('2')]);
+        assert_eq!(field(&form), "  Month: 12▏", "no longer red");
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char(CTRL_S)), Action::Submit);
+    }
+
+    /// A date is typed over the way any text is — erase a digit, type its replacement — though
+    /// the field in between is no date: the shape is the objection's to judge, not the keys'. A
+    /// separator types as the one the format writes there, and as nothing past its end.
+    #[test]
+    fn a_date_is_typed_over_through_a_value_that_is_no_date() {
+        let mut form = Form::new().date("Due", "2025-12-04", "YYYY-MM-DD");
+        edit(&mut form, [Key::Home, Key::ArrowRight, Key::ArrowRight, Key::ArrowRight, Key::ArrowRight]);
+        edit(&mut form, [Key::Backspace]);
+        assert_eq!(form.text_value("Due"), Some("202-12-04"), "erased, though no date");
+        assert_eq!(form.objections(), ["Due takes a date written YYYY-MM-DD"]);
+        edit(&mut form, [Key::Char('6')]);
+        assert_eq!((form.text_value("Due"), form.objections().len()), (Some("2026-12-04"), 0));
+        edit(&mut form, [Key::End, Key::Char('/')]);
+        assert_eq!(form.text_value("Due"), Some("2026-12-04"), "nothing past the format's end");
+
+        let mut form = Form::new().date("Due", "", "DD/MM/YY");
+        edit(&mut form, typing("04-12.26"));
+        assert_eq!(form.text_value("Due"), Some("04/12/26"), "each separator as the format's");
+    }
+
+    /// A date field's header says the format its date is written in, and the fields it stands
+    /// with line their values up under the whole header.
+    #[test]
+    fn a_date_field_s_header_shows_its_format() {
+        let form = Form::new().date("Due", "", "DD/MM/YY").text("Name", "");
+        assert_eq!(drawn(&form)[..2], ["  Due (DD/MM/YY): ▏", "  Name:           ▏"]);
+    }
+
+    /// A secret is drawn as one `•` per character, the caret among them where it stands, and
+    /// answers the text itself. Its words are not drawn, so Ctrl+←/→ do not stop at them — they go
+    /// to the ends, where in a plain field they would stop at `cd`.
+    #[test]
+    fn a_secret_is_drawn_as_dots_and_answers_its_text() {
+        let mut form = Form::new().secret("Key", "");
+        edit(&mut form, typing("ab cd"));
+        assert_eq!(drawn(&form)[0], "  Key: •••••▏");
+        edit(&mut form, [Key::ArrowLeft, Key::ArrowLeft]);
+        assert_eq!(drawn_on(&form, 0)[0], "▸ Key: •••▏••", "the caret among the dots");
+        assert_eq!(form.answers_toml(), "Key = \"ab cd\"\n");
+
+        edit(&mut form, [sent(CTRL_LEFT), Key::Char('<'), sent(CTRL_RIGHT), Key::Char('>')]);
+        assert_eq!(form.text_value("Key"), Some("<ab cd>"), "to either end, past the space");
+        let mut plain = Form::new().text("Key", "ab cd");
+        edit(&mut plain, [sent(CTRL_LEFT), Key::Char('<')]);
+        assert_eq!(plain.text_value("Key"), Some("ab <cd"), "where a plain field stops");
+    }
+
+    /// The caller's objections are drawn with the form's own, after them, and dim Submit as they
+    /// do; a repaint without any draws the button live.
+    #[test]
+    fn a_caller_s_objections_are_drawn_with_the_form_s_own() {
+        let form = Form::new().number("Month", "13", 1..=12).text("Topic", "");
+        let rows = focusables(&form);
+        let shown = |raised: &[String]| -> Vec<String> {
+            let frame = compose(&form, &rows, 0, 80, &[], raised, &Opened::of(&form));
+            frame.lines.iter().map(|line| console::strip_ansi_codes(line).trim_end().to_string()).collect()
+        };
+        let lines = shown(&["a topic needs a name".to_string()]);
+        let at = lines.iter().position(|line| line.contains('✗')).expect("objections");
+        assert_eq!(
+            lines[at..at + 2],
+            ["  ✗ Month takes a whole number from 1 to 12", "  ✗ a topic needs a name"]
+        );
+        let frame = compose(&form, &rows, 0, 80, &[], &["a topic needs a name".into()], &Opened::of(&form));
+        assert!(frame.lines.contains(&format!("  {}", _style("[ Submit ]").dim())), "dim");
+    }
+
+    /// A Submit the caller objects to does not submit, as one the form objects to does not — but it
+    /// repaints, so the objection it was refused for is on screen even if it is news since the last
+    /// frame. Every other action passes untouched, without asking the caller at all.
+    #[test]
+    fn a_caller_s_objection_turns_submit_into_a_repaint() {
+        let form = Form::new().text("Topic", "");
+        let mut asked = 0;
+        let mut object = |_: &Form| {
+            asked += 1;
+            vec!["a topic needs a name".to_string()]
+        };
+        assert_eq!(_vetted(Action::Submit, &form, &mut object), Action::Redraw);
+        assert_eq!(_vetted(Action::Redraw, &form, &mut object), Action::Redraw);
+        assert_eq!(_vetted(Action::Ignored, &form, &mut object), Action::Ignored);
+        assert_eq!(_vetted(Action::Cancel, &form, &mut object), Action::Cancel);
+        assert_eq!(asked, 1, "asked at the submit alone");
+        assert_eq!(_vetted(Action::Submit, &form, &mut |_| Vec::new()), Action::Submit);
+    }
+
+    /// A rows item fixture: two errands, and a field after them to leave the list for.
+    fn errands() -> Form {
+        Form::new().rows("Errands", ["post office", "bank"]).text("Note", "")
+    }
+
+    /// `keys` pressed in turn from row `row` of the first rows item, each against the rows as they
+    /// stand — rows come and go under these keys, as they would in a run — and where the cursor
+    /// ended.
+    fn on_row(form: &mut Form, row: usize, keys: impl IntoIterator<Item = Key>) -> Focus {
+        let start = Focus::Row { item: 0, row };
+        let mut focus = focusables(form).iter().position(|at| *at == start).expect("the row");
+        for key in keys {
+            let rows = focusables(form);
+            apply(form, &rows, &mut focus, key);
+        }
+        focusables(form)[focus]
+    }
+
+    /// A rows item is lines of text under its label, each a stop for the cursor and edited as a
+    /// text field is, its caret drawn as a field's is. The answers are the rows as they stand.
+    #[test]
+    fn rows_are_lines_of_text_edited_in_place() {
+        let mut form = errands();
+        assert_eq!(
+            drawn(&form)[..5],
+            ["Errands:", "  post office▏", "  bank▏", "  Note: ▏", ""],
+            "{:#?}",
+            drawn(&form)
+        );
+        let at = on_row(&mut form, 1, [Key::Home, Key::Char('>'), Key::Char(' '), Key::ArrowDown]);
+        assert_eq!(at, Focus::Text { item: 1 }, "↓ leaves the last row as any row");
+        assert_eq!(form.row_values("Errands"), ["post office", "> bank"], "space types, Home is the start");
+        assert_eq!(form.answers_toml(), "Errands = [\"post office\", \"> bank\"]\nNote = \"\"\n");
+    }
+
+    /// Ctrl+N opens a blank row below the cursor's and moves to it; Ctrl+D deletes the cursor's
+    /// row, the cursor staying put — on the row that took its place. The last row left is blanked
+    /// rather than deleted: there is always a row to type in.
+    #[test]
+    fn ctrl_n_opens_a_row_below_and_ctrl_d_deletes_one() {
+        let mut form = errands();
+        let at = on_row(&mut form, 0, [Key::Char(CTRL_N)].into_iter().chain(typing("gym")));
+        assert_eq!(at, Focus::Row { item: 0, row: 1 }, "on the row it opened");
+        assert_eq!(form.row_values("Errands"), ["post office", "gym", "bank"]);
+        let at = on_row(&mut form, 1, [Key::Char(CTRL_D)]);
+        assert_eq!(at, Focus::Row { item: 0, row: 1 }, "on the row that took its place");
+        assert_eq!(form.row_values("Errands"), ["post office", "bank"]);
+        let at = on_row(&mut form, 1, [Key::Char(CTRL_D), Key::Char(CTRL_D), Key::Char(CTRL_D)]);
+        assert_eq!(at, Focus::Row { item: 0, row: 0 }, "the last one deleted, the cursor on the one before");
+        let Item::Rows { rows, .. } = &form.items[0] else { panic!("rows") };
+        assert_eq!(rows, &[String::new()], "one blank row left, which answers nothing");
+        assert_eq!(drawn(&form)[1], "  ▏");
+    }
+
+    /// Alt+↑ and Alt+↓ move the cursor's row past its neighbour, and the cursor goes with it —
+    /// whichever way the terminal sends Alt. At the end it would move past, nothing happens.
+    #[test]
+    fn alt_arrows_move_a_row_and_the_cursor_goes_with_it() {
+        let mut form = Form::new().rows("Errands", ["post office", "bank", "gym"]);
+        let at = on_row(&mut form, 0, [sent("[1;3B"), sent("[1;3B")]);
+        assert_eq!(at, Focus::Row { item: 0, row: 2 }, "with the row it moved");
+        assert_eq!(form.row_values("Errands"), ["bank", "gym", "post office"]);
+        let rows = focusables(&form);
+        let mut focus = 2;
+        assert_eq!(apply(&mut form, &rows, &mut focus, sent("[1;3B")), Action::Ignored, "already last");
+        let at = on_row(&mut form, 2, [sent("\u{1b}[A")]);
+        assert_eq!(at, Focus::Row { item: 0, row: 1 }, "Alt sent as an escape of its own");
+        assert_eq!(form.row_values("Errands"), ["bank", "post office", "gym"]);
+        let (rows, mut focus) = (focusables(&form), 0);
+        assert_eq!(apply(&mut form, &rows, &mut focus, sent("\u{1b}[A")), Action::Ignored, "already first");
+    }
+
+    /// Ctrl+Z takes back the latest step in the item, one per press: a row opened, deleted or
+    /// moved, or a row's typing — which is one step however many keys it took, even with the caret
+    /// moved in between. The cursor goes back to the row the step was taken on. With nothing left
+    /// to take back, nothing happens.
+    #[test]
+    fn ctrl_z_takes_back_one_step_and_a_row_s_typing_is_one() {
+        let mut form = errands();
+        on_row(&mut form, 1, typing("s").into_iter().chain([Key::Home]).chain(typing("big ")));
+        on_row(&mut form, 0, [Key::Char(CTRL_N)].into_iter().chain(typing("gym")));
+        on_row(&mut form, 0, [sent("[1;3B")]);
+        assert_eq!(form.row_values("Errands"), ["gym", "post office", "big banks"]);
+
+        let undone = |form: &mut Form| {
+            let at = on_row(form, 0, [Key::Char(CTRL_Z)]);
+            (at, form.row_values("Errands").join(" | "))
+        };
+        let row = |row| Focus::Row { item: 0, row };
+        assert_eq!(undone(&mut form), (row(0), "post office | gym | big banks".into()), "the move");
+        assert_eq!(undone(&mut form), (row(1), "post office | big banks".into()), "the typing in the new row");
+        assert_eq!(undone(&mut form), (row(0), "post office | big banks".into()), "the new row itself");
+        let Item::Rows { rows, .. } = &form.items[0] else { panic!("rows") };
+        assert_eq!(rows.len(), 2, "gone, not blank");
+        assert_eq!(undone(&mut form), (row(1), "post office | bank".into()), "both edits of a row, as one");
+        assert!(form.undo.is_empty());
+        let rows = focusables(&form);
+        let mut focus = 0;
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char(CTRL_Z)), Action::Ignored, "nothing left");
+    }
+
+    /// Each rows item takes back its own steps: Ctrl+Z in one leaves the other's alone, however
+    /// they were taken in between.
+    #[test]
+    fn each_rows_item_takes_back_its_own_steps() {
+        let mut form = Form::new().rows("Errands", ["bank"]).rows("Calls", ["mum"]);
+        let rows = focusables(&form);
+        let (mut errands, mut calls) = (0, 1);
+        apply(&mut form, &rows, &mut errands, Key::Char('!'));
+        apply(&mut form, &rows, &mut calls, Key::Char('?'));
+        apply(&mut form, &rows, &mut errands, Key::Char(CTRL_Z));
+        assert_eq!((form.row_values("Errands"), form.row_values("Calls")), (vec!["bank"], vec!["mum?"]));
+    }
+
+    /// The caret goes with the cursor from row to row, keeping its column as near as the next
+    /// row's length allows; a row keeps none once left. Alt+↑/↓ take it along with the row, and any
+    /// other step that changes the rows puts it back at the end.
+    #[test]
+    fn a_row_s_caret_goes_with_the_cursor_to_the_next_row() {
+        let mut form = errands().rows("More", ["x"]);
+        on_row(&mut form, 0, [Key::Home, Key::ArrowRight, Key::ArrowRight]);
+        let row = |form: &Form, at: usize| drawn_on(form, at)[at + 1].clone();
+        assert_eq!(row(&form, 0), "▸ po▏st office");
+        on_row(&mut form, 0, [Key::ArrowDown]);
+        assert_eq!(row(&form, 1), "▸ ba▏nk", "the same column");
+        assert_eq!(row(&form, 0), "▸ post office▏", "and none kept where it was");
+        on_row(&mut form, 1, [Key::End, Key::ArrowLeft, Key::ArrowUp]);
+        assert_eq!(row(&form, 0), "▸ pos▏t office");
+        on_row(&mut form, 0, [Key::End, Key::ArrowLeft, Key::ArrowDown]);
+        assert_eq!(row(&form, 1), "▸ bank▏", "no further than the row's end");
+        on_row(&mut form, 1, [Key::Home, Key::ArrowDown, Key::ArrowUp]);
+        assert_eq!(row(&form, 1), "▸ bank▏", "and none kept once the cursor leaves the list");
+
+        on_row(&mut form, 1, [Key::Home, Key::ArrowRight, sent("[1;3A")]);
+        assert_eq!((form.row_values("Errands"), row(&form, 0)), (vec!["bank", "post office"], "▸ b▏ank".into()));
+        on_row(&mut form, 0, [Key::Char(CTRL_N), Key::ArrowUp]);
+        assert_eq!(row(&form, 0), "▸ bank▏", "a new row: back at the end");
+    }
+
+    /// A rows item answers its written rows, present even when there are none — "none" is an
+    /// answer, as for a checkbox group. A blank row is where a row was opened and never written:
+    /// no answer, spaces or not. An item opened with no rows at all is drawn with one blank.
+    #[test]
+    fn a_blank_row_is_no_answer() {
+        let form = Form::new()
+            .rows("Errands", ["post office", "", "   ", "bank"])
+            .rows("Calls", Vec::<String>::new());
+        assert_eq!(form.row_values("Errands"), ["post office", "bank"]);
+        assert_eq!(form.answers_toml(), "Calls = []\nErrands = [\"post office\", \"bank\"]\n");
+        assert_eq!(drawn(&form)[5..7], ["Calls:", "  ▏"], "{:#?}", drawn(&form));
+        assert!(form.row_values("Nowhere").is_empty());
+    }
+
+    /// The keys that shape a list are listed on a form with rows, and on no other.
+    #[test]
+    fn the_rows_keys_are_listed_only_where_there_are_rows() {
+        let keys = |form: &Form| drawn(form).last().cloned().unwrap_or_default();
+        let rows = keys(&errands());
+        for hint in ["ctrl+n new row", "ctrl+d delete row", "alt+↑/↓ move row", "ctrl+z undo"] {
+            assert!(rows.contains(hint), "{hint:?} in {rows:?}");
+        }
+        assert!(!keys(&Form::new().text("Note", "")).contains("row"));
+    }
+
+    /// An escape sequence `console` read only the start of is drained to its end — and no further.
+    /// Alt+↑'s `3A` would otherwise type into a text field, F1's `P` too, and a mouse report its
+    /// numbers. A key typed after one stays where it is, for the next read; a sequence cut short is
+    /// not waited for.
+    #[test]
+    fn an_escape_sequence_is_read_whole_and_no_further() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        // A socket for the terminal: what decides is what is waiting, and a socket has it waiting
+        // the moment it is written — a pty's other side gets it a moment later.
+        let finish = |read: &str, waiting: &str| -> (String, String) {
+            let (mut terminal, mut form_side) = std::os::unix::net::UnixStream::pair().expect("a pair");
+            terminal.write_all(waiting.as_bytes()).expect("written");
+            let whole = _finish_escape(form_side.as_raw_fd(), read.chars().collect());
+            drop(terminal);
+            let mut left = String::new();
+            form_side.read_to_string(&mut left).expect("the rest");
+            (whole.into_iter().collect(), left)
+        };
+        let pair = |whole: &str, left: &str| (whole.to_owned(), left.to_owned());
+        assert_eq!(finish("[1;", "3Ax"), pair("[1;3A", "x"), "Alt+↑, then x typed");
+        assert_eq!(finish("[1;", "5Dx"), pair(CTRL_LEFT, "x"), "Ctrl+←");
+        assert_eq!(finish("[15", "~x"), pair("[15~", "x"), "F5");
+        assert_eq!(finish("O", "Px"), pair("OP", "x"), "F1: a function key's, one more");
+        assert_eq!(finish("[<6", "5;12;7Mx"), pair("[<65;12;7M", "x"), "a wheel turn");
+        assert_eq!(finish("\u{1b}", "[Ax"), pair("\u{1b}[A", "x"), "Alt+↑ sent as two escapes");
+        assert_eq!(finish("x", "y"), pair("x", "y"), "Alt+x is whole already");
+        assert_eq!(finish("[1;", ""), pair("[1;", ""), "cut short: dropped, not waited for");
     }
 
     /// The raw-mode regression, pinned at the OS level with a real pty pair. The bug: the form
@@ -3794,12 +4941,16 @@ mod tests {
 
     /// Ctrl+A (which a classic terminal delivers as the same byte console maps to Home) ticks
     /// every checkbox; when everything is already ticked, it unticks everything. Radios and
-    /// text stay untouched, and a form with no checkboxes ignores it entirely.
+    /// text stay untouched, and a form with no checkboxes ignores it entirely. In a text field it
+    /// is Home, and takes the caret to the start instead.
     #[test]
     fn ctrl_a_toggles_all_checkboxes_and_only_checkboxes() {
         let mut form = form();
         let rows = focusables(&form);
-        let mut focus = 4; // even from a TEXT field, the toggle is form-wide
+        let mut focus = 4; // a TEXT field, where Ctrl+A is Home: no box moves
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Home), Action::Ignored, "empty: nowhere to go");
+        assert!(form.checked("Tops").is_empty(), "the caret's key, not the form's");
+        let mut focus = 2; // from a radio, the toggle is form-wide
         assert_eq!(apply(&mut form, &rows, &mut focus, Key::Home), Action::Redraw);
         assert_eq!(form.checked("Tops"), ["a", "b"], "everything ticked at once");
         assert_eq!(form.chosen("Size"), None, "radios are not an 'all' kind of question");
@@ -4432,7 +5583,7 @@ mod tests {
         let rows = focusables(&form);
         let opened = Opened::of(&form);
 
-        let on_first = compose(&form, &rows, 0, 80, &[], &opened);
+        let on_first = compose(&form, &rows, 0, 80, &[], &[], &opened);
         let focused = console::strip_ansi_codes(&on_first.lines[on_first.focused]).to_string();
         assert!(on_first.lines[on_first.focused].contains(FOCUS_ON));
         assert!(focused.contains("git"), "the first live cell is git's: {focused:?}");
@@ -4440,7 +5591,7 @@ mod tests {
         assert!(on_first.lines[on_first.foot + 1].contains("[ Submit ]"));
         assert!(on_first.focused < on_first.foot, "a cell is in the body");
 
-        let on_submit = compose(&form, &rows, rows.len() - 1, 80, &[], &opened);
+        let on_submit = compose(&form, &rows, rows.len() - 1, 80, &[], &[], &opened);
         assert_eq!(on_submit.focused, on_submit.foot + 1, "Submit is the footer's second line");
     }
 
@@ -4452,6 +5603,7 @@ mod tests {
     #[test]
     fn fold_titles_wear_the_filter_blocks_colour() {
         let violet = |text: &str| _style(text).color256(FILTER_VIOLET).to_string();
+        let darker = |text: &str| _style(text).color256(FOLD_FOOT_VIOLET).to_string();
         let form = Form::new()
             .collapsible()
             .grid(
@@ -4468,9 +5620,14 @@ mod tests {
         let line = |want: &str| {
             lines.iter().find(|line| console::strip_ansi_codes(line).trim() == want).expect("drawn").clone()
         };
-        assert_eq!(line("v one"), format!("  {}", violet("v one")), "an open section's head");
-        assert_eq!(line("^ --- one"), format!("  {}", violet("^ --- one")), "and its foot, behind the rule");
-        assert_eq!(line("> two"), format!("  {}", violet("> two")), "a shut one");
+        // The arrow and the title are coloured apart, each as `_fold_lines` styles them.
+        assert_eq!(line("v one"), format!("  {}{}", violet("v "), violet("one")), "an open section's head");
+        assert_eq!(
+            line("^ --- one"),
+            format!("  {}{}", darker("^ --- "), darker("one")),
+            "and its foot, behind the rule, a shade darker"
+        );
+        assert_eq!(line("> two"), format!("  {}{}", violet("> "), violet("two")), "a shut one");
         assert_eq!(line("[ ]  a").trim_start(), "[ ]  a", "the entries themselves stay plain");
     }
 
@@ -4659,7 +5816,7 @@ mod tests {
         assert_eq!(row(&form, "wanted"), "  [x] wanted", "the user's own tick is an x");
         assert_eq!(
             row(&form, "installed"),
-            _style("  [ ] installed").red().to_string(),
+            format!("  {}", _style("[ ] installed").red()),
             "a fact undone"
         );
 
@@ -4869,12 +6026,275 @@ mod tests {
     fn the_hints_tell_only_what_the_arrows_do_here() {
         let hints = |form: &Form| drawn(form).last().cloned().unwrap_or_default();
         let stepper = hints(&Form::new().stepper("S", &["a", "b"], "a"));
-        assert!(stepper.starts_with("↑/↓ move · space picks · ←/→ step ◂ ▸ ·"), "{stepper}");
+        assert!(stepper.starts_with("↑/↓ move · ←/→ step ◂ ▸ ·"), "{stepper}");
         assert!(!hints(&Form::new().stepper("S", &["a"], "a")).contains("step"));
         assert!(!hints(&form()).contains("step"));
         assert!(hints(&form()).starts_with("↑/↓ move ·"));
         assert!(hints(&form().collapsible()).starts_with("↑/↓/←/→ move ·"));
         let grid = Form::new().grid("G", &["a"], vec![GridRow::named("r").cells(vec![GridCell::open(None)])]);
         assert!(hints(&grid).starts_with("↑/↓/←/→ move ·"));
+    }
+
+    /// Space and Ctrl+A are listed only where they do something: Space where there is a box, a
+    /// radio or a cell to pick, Ctrl+A where there are boxes for "all" to mean. A box nobody can
+    /// tick — locked, or a comment row in an option's slot — is not one. And it is the form that is
+    /// asked, not the screen: a shut section's boxes still count, as Ctrl+A still reaches them.
+    #[test]
+    fn space_and_ctrl_a_are_listed_only_where_they_do_something() {
+        let listed = |form: &Form| {
+            let keys = drawn(form).last().cloned().unwrap_or_default();
+            (keys.contains("space picks"), keys.contains("ctrl+a all/none"))
+        };
+        let grid = |cell: GridCell| Form::new().grid("G", &["a"], vec![GridRow::named("r").cells(vec![cell])]);
+        assert_eq!(listed(&Form::new().text("Name", "")), (false, false), "a field types its space");
+        assert_eq!(listed(&Form::new().stepper("S", &["a", "b"], "a")), (false, false), "←/→ step it");
+        assert_eq!(listed(&Form::new().radio("Size", &["S", "M"])), (true, false), "no \"all\" of one");
+        assert_eq!(listed(&grid(GridCell::open(None))), (true, false), "Ctrl+A ticks groups' boxes");
+        assert_eq!(listed(&Form::new().checkboxes("Tops", &["a"])), (true, true));
+
+        let locked = Form::new().choices("Tops", vec![Choice::named("a").locked(), Choice::comment("# b")]);
+        assert_eq!(listed(&locked), (false, false), "nothing there is the user's to tick");
+        assert_eq!(listed(&grid(GridCell::locked(true))), (false, false));
+        let shut = Form::new().collapsible().choices("Tops", vec![Choice::named("a").heading("A")]).all_folded();
+        assert_eq!(listed(&shut), (true, true), "folded away, and still there");
+    }
+
+    /// `keys` pressed in turn from the first row of `form`, each against the rows as they stand —
+    /// as a run delivers them, since a search changes which rows there are — and where the cursor
+    /// ended.
+    fn pressed(form: &mut Form, keys: impl IntoIterator<Item = Key>) -> usize {
+        let mut focus = 0;
+        for key in keys {
+            let rows = focusables(form);
+            apply(form, &rows, &mut focus, key);
+        }
+        focus
+    }
+
+    /// `/` opens a search line at the top, under the cursor, and what is typed there narrows the
+    /// list to the entries that say it — a section left with nothing to show going with them,
+    /// heading and all. The line says how many it found. ↓ goes back to the list, and an entry
+    /// searched out of sight keeps its answer.
+    #[test]
+    fn slash_opens_a_search_line_that_narrows_the_list() {
+        let mut form = sectioned().searchable();
+        let focus = pressed(&mut form, [Key::Char('/')].into_iter().chain(typing("fire")));
+        assert_eq!((focusables(&form)[focus], form.search.as_deref()), (Focus::Search, Some("fire")));
+        assert_eq!(
+            drawn_on(&form, focus),
+            [
+                "▸ / fire▏  1 found",
+                "",
+                "packages:",
+                "  web",
+                "  [ ] firefox",
+                "",
+                "  [ Submit ]",
+                "↑/↓ move · space picks · ctrl+a all/none · / search · ctrl+s submit · enter next/submit · esc clears the search",
+            ]
+        );
+        let focus = pressed(&mut form, [Key::ArrowDown, Key::Char(' ')]); // from the open line
+        assert_eq!(focusables(&form)[focus], Focus::Option { item: 0, option: 3 }, "on firefox");
+        assert_eq!(form.checked("packages"), ["jq", "firefox"], "jq, searched out, keeps its tick");
+        assert_eq!(drawn_on(&form, focus)[0], "  / fire▏  1 found", "the line stays while it has words");
+    }
+
+    /// An entry is found when its row holds EVERY word typed — anywhere in its name or its note,
+    /// case aside, colour aside. Its tags are not its row: a match nobody can see on screen would
+    /// be a row nobody can account for.
+    #[test]
+    fn a_search_finds_the_rows_that_say_every_word() {
+        let mut form = Form::new().searchable().choices(
+            "apps",
+            vec![
+                Choice::named("Firefox").note("a web browser"),
+                Choice::named("fire extinguisher"),
+                Choice::named("\x1b[31mred\x1b[0m wine"),
+                Choice::named("zed").note("an editor").tags(&["browser"]),
+            ],
+        );
+        let found = |form: &mut Form, words: &str| -> Vec<usize> {
+            form.search = Some(words.to_string());
+            (0..4).filter(|slot| !form.searched_out(0, *slot)).collect()
+        };
+        assert_eq!(found(&mut form, "fire fox"), [0], "both words, so not the extinguisher");
+        assert_eq!(found(&mut form, "FIRE"), [0, 1], "case aside");
+        assert_eq!(found(&mut form, "red wine"), [2], "colour aside");
+        assert_eq!(found(&mut form, "edit"), [3], "the note is the row's too, and part of a word will do");
+        assert_eq!(found(&mut form, "browser"), [0], "zed's tag is not on its row");
+        assert_eq!(found(&mut form, "  "), [0, 1, 2, 3], "no words, nothing searched out");
+        form.search = None;
+        assert!(!form.searched_out(0, 1), "a shut line searches nothing");
+    }
+
+    /// Esc on the search line takes the search back and leaves the form open — it is the one row
+    /// where Esc does not cancel. Anywhere else it cancels, search or no search: pressed twice,
+    /// since on a searchable form one Esc too many is an easy slip.
+    #[test]
+    fn esc_on_the_search_line_shuts_it_and_the_form_stays() {
+        let mut form = sectioned().searchable();
+        pressed(&mut form, [Key::Char('/'), Key::Char('g')]);
+        let rows = focusables(&form);
+        let mut focus = 0;
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Redraw, "not Cancel");
+        assert_eq!((form.search.as_deref(), focus), (None, 0));
+        assert_eq!(focusables(&form)[0], Focus::Option { item: 0, option: 0 }, "every row back");
+
+        pressed(&mut form, [Key::Char('/'), Key::Char('g'), Key::ArrowDown]);
+        let rows = focusables(&form);
+        let mut focus = 1; // git, in the list
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Redraw, "asks again");
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Cancel, "and goes");
+    }
+
+    /// Ctrl+C cancels only when pressed twice in a row. The first press is kept, and what a second
+    /// would do is said in bold in place of the keys line; the second cancels. A text field does
+    /// not type it.
+    #[test]
+    fn ctrl_c_cancels_only_when_pressed_twice_in_a_row() {
+        let mut form = Form::new().text("Name", "Ada").checkboxes("Toppings", &["olives"]);
+        let rows = focusables(&form);
+        let mut focus = 0;
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::CtrlC), Action::Redraw);
+        assert_eq!(form.cancelling, Some(CancelKey::CtrlC));
+        assert_eq!(form.text_value("Name"), Some("Ada"), "not typed");
+        let lines = drawn_on(&form, focus);
+        assert_eq!(lines.last().map(String::as_str), Some("press ctrl+c again to cancel"));
+        assert!(!lines.iter().any(|line| line.contains("esc cancels")), "in place of the keys");
+        let styled = render(&form, &rows, focus, 200, &[], &Opened::of(&form));
+        assert_eq!(styled.last(), Some(&_style("press ctrl+c again to cancel").bold().to_string()));
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::CtrlC), Action::Cancel);
+    }
+
+    /// Any key between the two presses takes the first back and does what it does. One that changes
+    /// nothing still repaints, to take the line away. Ctrl+C after it is a first press again.
+    #[test]
+    fn a_key_between_the_presses_takes_the_first_back() {
+        let mut form = Form::new().checkboxes("Toppings", &["olives", "onion"]);
+        let rows = focusables(&form);
+        let mut focus = 0;
+        apply(&mut form, &rows, &mut focus, Key::CtrlC);
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::ArrowDown), Action::Redraw);
+        assert_eq!((focus, form.cancelling), (1, None), "moved, and taken back");
+        assert!(drawn_on(&form, focus).last().is_some_and(|keys| keys.ends_with("esc cancels")));
+        apply(&mut form, &rows, &mut focus, Key::CtrlC);
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char('q')), Action::Redraw, "line off");
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char('q')), Action::Ignored, "then nothing");
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::CtrlC), Action::Redraw, "a first press");
+    }
+
+    /// On a searchable form Esc asks for a second press, as Ctrl+C does, and each key counts only
+    /// its own: Esc after Ctrl+C is a first press. Where there is no search for Esc to leave, one
+    /// press cancels.
+    #[test]
+    fn esc_asks_twice_only_on_a_searchable_form() {
+        let mut form = sectioned().searchable();
+        let rows = focusables(&form);
+        let mut focus = 0;
+        apply(&mut form, &rows, &mut focus, Key::CtrlC);
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Redraw);
+        assert_eq!(form.cancelling, Some(CancelKey::Esc));
+        assert_eq!(drawn_on(&form, focus).last().map(String::as_str), Some("press esc again to cancel"));
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Cancel);
+
+        let mut form = sectioned();
+        let rows = focusables(&form);
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Escape), Action::Cancel);
+    }
+
+    /// A search line left blank shuts behind the cursor — it has nothing to stay open for — and the
+    /// cursor lands where it was going. `/` from the list goes back to an open line, words intact.
+    #[test]
+    fn a_search_line_left_blank_shuts_behind_the_cursor() {
+        let mut form = sectioned().searchable();
+        let focus = pressed(&mut form, [Key::Char('/'), Key::ArrowDown]);
+        assert_eq!((form.search.as_deref(), focus), (None, 0), "shut, the cursor on the first row");
+        let focus = pressed(&mut form, [Key::Char('/'), Key::ArrowUp]);
+        assert_eq!((form.search.as_deref(), focusables(&form)[focus]), (None, Focus::Submit), "↑ wraps");
+
+        let focus = pressed(&mut form, [Key::Char('/'), Key::Char('j'), Key::Enter]);
+        assert_eq!(form.search.as_deref(), Some("j"), "words keep it open");
+        assert_eq!(focusables(&form)[focus], Focus::Option { item: 0, option: 1 }, "Enter: to jq");
+        let mut focus = focus;
+        let rows = focusables(&form);
+        apply(&mut form, &rows, &mut focus, Key::Char('/'));
+        assert_eq!((focus, form.search.as_deref()), (0, Some("j")), "back to the line, words intact");
+    }
+
+    /// The search line is a line of text like any field — edited at its caret, Ctrl+A its Home and
+    /// not "tick all" — and the keys a line has no use for pass through: Ctrl+S submits from it.
+    #[test]
+    fn the_search_line_is_edited_as_a_field_is() {
+        let mut form = sectioned().searchable();
+        pressed(&mut form, [Key::Char('/')].into_iter().chain(typing("rave")).chain([Key::Home, Key::Char('b')]));
+        assert_eq!(form.search.as_deref(), Some("brave"));
+        assert_eq!(form.checked("packages"), ["jq"], "Ctrl+A moved the caret, ticked nothing");
+        let rows = focusables(&form);
+        let mut focus = 0;
+        assert_eq!(apply(&mut form, &rows, &mut focus, Key::Char(CTRL_S)), Action::Submit);
+    }
+
+    /// `/` belongs to the search only where a letter means nothing else: a text field types it, and
+    /// a form that never asked for a search ignores it.
+    #[test]
+    fn slash_types_in_a_field_and_means_nothing_without_a_search() {
+        let mut plain = sectioned();
+        assert_eq!(pressed(&mut plain, [Key::Char('/')]), 0);
+        assert_eq!(plain.search, None, "not searchable: nothing opens");
+        assert!(!drawn(&plain).last().is_some_and(|keys| keys.contains("search")), "nor is it offered");
+
+        let mut field = Form::new().searchable().text("Path", "");
+        edit(&mut field, typing("/tmp"));
+        assert_eq!((field.text_value("Path"), field.search.as_deref()), (Some("/tmp"), None));
+    }
+
+    /// A search empties sections as a filter does, and a section it empties is not drawn at all —
+    /// no fold title over nothing, no plain heading over nothing. A shut section with a find in it
+    /// keeps its title, and the line's count includes the finds folded away.
+    #[test]
+    fn a_search_hides_the_sections_it_empties_and_counts_the_folded_finds() {
+        let mut folding = sectioned().collapsible().searchable().folded(0, 2);
+        folding.search = Some("fire".into());
+        assert_eq!(
+            drawn_on(&folding, 0),
+            [
+                "▸ / fire▏  1 found",
+                "",
+                "packages:",
+                "  > web",
+                "",
+                "  [ Submit ]",
+                "↑/↓/←/→ move · space picks · ctrl+a all/none · / search · ctrl+s submit · tab fold/unfold · enter next/submit · esc clears the search",
+            ],
+            "dev, emptied, is gone; web, shut, keeps its title over its find"
+        );
+        let mut nothing = sectioned().searchable();
+        nothing.search = Some("zzz".into());
+        let lines = drawn_on(&nothing, 0);
+        assert_eq!(lines[..4], ["▸ / zzz▏  nothing found", "", "packages:", ""], "{lines:#?}");
+    }
+
+    /// A keys line wider than the terminal wraps — between two keys, never inside one — where it
+    /// used to be cut short, taking the keys that end the form with it. Every line fits, none
+    /// starts or ends on the ` · `, and the lines read back as the one line a wide terminal shows.
+    #[test]
+    fn a_keys_line_too_wide_wraps_between_keys() {
+        let form = form().collapsible();
+        let rows = focusables(&form);
+        let keys_at = |width: usize| -> Vec<String> {
+            let lines = render(&form, &rows, 0, width, &[], &Opened::of(&form));
+            let submit = lines.iter().position(|line| line.contains("[ Submit ]")).expect("submit");
+            lines[submit + 1..].iter().map(|line| console::strip_ansi_codes(line).into_owned()).collect()
+        };
+        let whole = keys_at(400);
+        assert_eq!(whole.len(), 1, "a wide terminal holds them on one line: {whole:?}");
+        let wrapped = keys_at(40);
+        assert!(wrapped.len() > 1, "40 columns cannot: {wrapped:?}");
+        for line in &wrapped {
+            assert!(console::measure_text_width(line) <= 40 && !line.contains('…'), "fits: {line:?}");
+            let glue = |c: char| c == '·' || c == ' ';
+            assert!(!line.starts_with(glue) && !line.ends_with(glue), "breaks between keys: {line:?}");
+        }
+        assert_eq!(wrapped.join(" · "), whole[0], "nothing lost, nothing reordered");
     }
 }

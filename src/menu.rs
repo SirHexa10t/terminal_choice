@@ -9,10 +9,17 @@
 //!
 //! An option can be LOCKED: shown, dimmed, and refused with a reason when its number is typed.
 //! That is how a menu says what will be on offer without pretending it already is.
+//!
+//! A menu longer than the screen scrolls its list between the question and the prompt, which stay
+//! where they are: ↑/↓, PgUp/PgDn and the wheel move the list, and a number typed brings its option
+//! into view. Still no cursor — scrolling moves what is shown, not what is chosen.
 
 use console::{Key, Term};
 
-use crate::ui::{_await_input, _input_fd, _paint, _style, RawMode};
+use crate::ui::{
+    _armed_until, _await_input, _finish_escape, _input_fd, _paint, _style, _wheel_direction,
+    CancelKey, MouseCapture, RawMode, Woke, WHEEL_STEP,
+};
 
 /// One line of a menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,8 +41,20 @@ pub struct Menu {
     pub typed: String,
     /// Why the last Enter was refused. Shown until the next key, then gone.
     pub refused: Option<String>,
+    /// Ctrl+C pressed once, while it waits for its second press — see [`CancelKey`]. Said in
+    /// place of the keys line until the next key, or for two seconds without one.
+    pub cancelling: Option<CancelKey>,
     /// Whether the first pick is numbered 0 — see [`Menu::zeroth`].
     pub zeroth: bool,
+    /// The first pick in view, while the picks are more than the screen has room for. Display
+    /// state, like `typed`: moved by the scrolling keys and the wheel, and by typing a number whose
+    /// pick is out of view.
+    pub(crate) scroll: usize,
+    /// How many lines the menu may take: the terminal's height, as [`run_menu`] found it at the
+    /// last repaint — 0, the default, for no limit, which is how a menu draws when nothing has
+    /// measured a screen. Kept here rather than handed to `render` and `apply` apiece, because both
+    /// need the same page: what to draw, and what PgDn moves by.
+    pub(crate) height: usize,
 }
 
 /// How a menu ended.
@@ -108,11 +127,55 @@ impl Menu {
         let Ok(number) = self.typed.parse::<usize>() else {
             return Err("type a number".to_string());
         };
-        match number.checked_sub(self.first_number()).and_then(|at| self.picks.get(at).map(|pick| (at, pick))) {
+        match self.named().map(|at| (at, &self.picks[at])) {
             None => Err(format!("there is no {number} — pick {} to {}", self.first_number(), self.last_number())),
             Some((_, Pick { locked: Some(why), .. })) => Err(format!("{number} is not on offer yet — {why}")),
             Some((at, _)) => Ok(at),
         }
+    }
+
+    /// The index of the pick the number typed so far names, locked or not — if it names one.
+    fn named(&self) -> Option<usize> {
+        let number = self.typed.parse::<usize>().ok()?;
+        number.checked_sub(self.first_number()).filter(|at| *at < self.picks.len())
+    }
+
+    /// How many picks are in view at once: every one, unless `height` cuts the list short — then
+    /// what the screen has left once the lines above the list and below it are drawn, and never
+    /// none. Each of those is one line, so the page depends on the height alone.
+    fn window(&self) -> usize {
+        // The intro and the question above; the prompt, a refusal, and the keys below.
+        let around = self.intro.len() + 1 + 1 + usize::from(self.refused.is_some()) + 1;
+        match self.height {
+            0 => self.picks.len(),
+            height => height.saturating_sub(around).max(1).min(self.picks.len()),
+        }
+    }
+
+    /// The first pick in view: `scroll`, held back where it would leave the window short of picks
+    /// — the screen grew, or a refusal went.
+    fn first_shown(&self) -> usize {
+        self.scroll.min(self.picks.len() - self.window())
+    }
+
+    /// Scroll the list `rows` on — or back, not `down` — stopping at either end. Whether it moved.
+    fn scrolled(&mut self, down: bool, rows: usize) -> bool {
+        let first = self.first_shown();
+        self.scroll = match down {
+            true => (first + rows).min(self.picks.len() - self.window()),
+            false => first.saturating_sub(rows),
+        };
+        self.scroll != first
+    }
+
+    /// Scroll as little as brings the pick the typed number names into view, if it names one.
+    fn reveal_named(&mut self) {
+        let (Some(at), first, window) = (self.named(), self.first_shown(), self.window()) else { return };
+        self.scroll = match at {
+            at if at < first => at,
+            at if at >= first + window => at + 1 - window,
+            _ => first,
+        };
     }
 
     /// The number the first pick shows: 1 — or 0, for a [`Menu::zeroth`] pick.
@@ -133,11 +196,14 @@ impl Menu {
 
 /// The menu as displayable lines, clipped to `width` so no line can wrap — the same rule the form
 /// lives by, for the same reason: the repaint climbs back over exactly as many lines as it drew.
+/// No taller than [`Menu::height`] either, for that reason too: a list too long for it shows the
+/// window of it `scroll` says, and the keys line says how much is out of view either way.
 pub(crate) fn render(menu: &Menu, width: usize) -> Vec<String> {
     let mut lines: Vec<String> = menu.intro.clone();
     lines.push(menu.question.clone());
     let digits = menu.digits();
-    for (at, pick) in menu.picks.iter().enumerate() {
+    let (first, window) = (menu.first_shown(), menu.window());
+    for (at, pick) in menu.picks.iter().enumerate().skip(first).take(window) {
         let number = format!("{:>digits$})", at + menu.first_number());
         lines.push(match &pick.locked {
             // Dim, like a disabled box: shown so the reader knows it exists, and quiet about it.
@@ -151,7 +217,21 @@ pub(crate) fn render(menu: &Menu, width: usize) -> Vec<String> {
     if let Some(why) = &menu.refused {
         lines.push(_style(format!("  ✗ {why}")).red().bold().to_string());
     }
-    lines.push(_style("type a number · enter picks · esc cancels").dim().to_string());
+    // While the list scrolls: how much of it is out of view each way — which is also what ↑ and ↓
+    // would bring into view, so one entry is both where the list stands and the keys that move it.
+    let below = menu.picks.len() - first - window;
+    let scrolls = [(first > 0, format!("↑ {first} more")), (below > 0, format!("↓ {below} more"))];
+    let keys: Vec<String> = scrolls
+        .into_iter()
+        .filter_map(|(out_of_view, said)| out_of_view.then_some(said))
+        .chain(["type a number", "enter picks", "esc cancels"].map(String::from))
+        .collect();
+    // While Ctrl+C waits for its second press, what that press would do stands in their place,
+    // as on a form.
+    lines.push(match menu.cancelling {
+        Some(pressed) => _style(pressed.again()).bold().to_string(),
+        None => _style(keys.join(" · ")).dim().to_string(),
+    });
     lines.into_iter().map(|line| console::truncate_str(&line, width, "…").into_owned()).collect()
 }
 
@@ -161,27 +241,48 @@ pub(crate) fn render(menu: &Menu, width: usize) -> Vec<String> {
 /// - Backspace erases one.
 /// - Enter picks what was typed, or explains the refusal and clears the digits to try again.
 ///   With nothing typed it does nothing at all.
-/// - Esc cancels. Anything else is ignored.
+/// - A list longer than the screen scrolls: ↑/↓ a line, PgUp/PgDn a page, the wheel three lines,
+///   stopping at either end. A number typed — or erased back to one — brings its pick into view.
+/// - Esc cancels, and so does Ctrl+C pressed twice in a row — see [`CancelKey`]. Anything else is
+///   ignored.
 pub(crate) fn apply(menu: &mut Menu, key: Key) -> MenuAction {
     // Any key at all withdraws the last refusal: the message answered the Enter that caused it.
     let had_refused = menu.refused.take().is_some();
+    // And a first Ctrl+C, so a second counts only straight after it.
+    let armed = menu.cancelling.take();
+    // What a key that changes nothing earns: a repaint only when it withdrew either, which has to
+    // come off the screen.
+    let quiet = if had_refused || armed.is_some() { MenuAction::Redraw } else { MenuAction::Ignored };
+    let scrolled = |moved: bool| if moved { MenuAction::Redraw } else { quiet };
     match key {
+        Key::CtrlC if armed == Some(CancelKey::CtrlC) => MenuAction::Done(Chosen::Cancelled),
+        Key::CtrlC => {
+            menu.cancelling = Some(CancelKey::CtrlC);
+            MenuAction::Redraw
+        }
         Key::Escape => MenuAction::Done(Chosen::Cancelled),
         Key::Char(digit) if digit.is_ascii_digit() => {
             if menu.typed.len() >= menu.digits() {
-                return if had_refused { MenuAction::Redraw } else { MenuAction::Ignored };
+                return quiet;
             }
             menu.typed.push(digit);
+            menu.reveal_named();
             MenuAction::Redraw
         }
         Key::Backspace => match menu.typed.pop() {
-            Some(_) => MenuAction::Redraw,
-            None if had_refused => MenuAction::Redraw,
-            None => MenuAction::Ignored,
+            Some(_) => {
+                menu.reveal_named();
+                MenuAction::Redraw
+            }
+            None => quiet,
         },
-        Key::Enter if menu.typed.is_empty() => {
-            if had_refused { MenuAction::Redraw } else { MenuAction::Ignored }
-        }
+        Key::ArrowUp | Key::ArrowDown => scrolled(menu.scrolled(key == Key::ArrowDown, 1)),
+        Key::PageUp | Key::PageDown => scrolled(menu.scrolled(key == Key::PageDown, menu.window())),
+        Key::UnknownEscSeq(ref seq) => match _wheel_direction(seq) {
+            Some(down) => scrolled(menu.scrolled(down, WHEEL_STEP)),
+            None => quiet,
+        },
+        Key::Enter if menu.typed.is_empty() => quiet,
         Key::Enter => match menu.answer() {
             Ok(at) => MenuAction::Done(Chosen::Picked(at)),
             Err(why) => {
@@ -190,8 +291,7 @@ pub(crate) fn apply(menu: &mut Menu, key: Key) -> MenuAction {
                 MenuAction::Redraw
             }
         },
-        _ if had_refused => MenuAction::Redraw,
-        _ => MenuAction::Ignored,
+        _ => quiet,
     }
 }
 
@@ -204,25 +304,44 @@ pub fn run_menu(menu: &mut Menu) -> std::io::Result<Chosen> {
     }
     let (fd, _tty_handle) = _input_fd()?;
     let _raw = RawMode::engage(fd)?;
+    // The wheel scrolls the list — and without the claim, the terminal would scroll ITSELF under
+    // the repaint, as it would under the form's. Dropped before the raw guard, as there.
+    let _mouse = MouseCapture::engage(&term)?;
     term.hide_cursor()?;
     term.flush()?;
     let mut on_screen = 0;
+    // When a first Ctrl+C stops waiting for its second — see `CancelKey`.
+    let mut deadline = _armed_until(menu.cancelling);
     let chosen = loop {
-        let width = (term.size().1 as usize).max(20);
-        let lines = render(menu, width);
+        let (rows_tall, columns) = term.size();
+        // One line fewer than the terminal has, for the form's reason: a frame that fills it
+        // exactly scrolls the screen with its last newline. Asked every repaint, so resizes count.
+        menu.height = (rows_tall as usize).saturating_sub(1).max(1);
+        let lines = render(menu, (columns as usize).max(20));
         _paint(&term, &lines, on_screen)?;
         on_screen = lines.len();
         let action = loop {
-            match _await_input(fd) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => break MenuAction::Done(Chosen::Cancelled),
-            }
-            match term.read_key() {
-                Err(_) => break MenuAction::Done(Chosen::Cancelled),
-                Ok(key) => match apply(menu, key) {
-                    MenuAction::Ignored => continue,
-                    other => break other,
+            let key = match _await_input(fd, deadline) {
+                // Raw, so Ctrl+C is a key, as on a form — see `run_with_objections`.
+                Ok(Woke::Key) => match term.read_key_raw() {
+                    Err(_) => break MenuAction::Done(Chosen::Cancelled),
+                    // Made whole, so the tail of a wheel report or of a key never types a digit.
+                    Ok(Key::UnknownEscSeq(seq)) => Key::UnknownEscSeq(_finish_escape(fd, seq)),
+                    Ok(key) => key,
                 },
+                Ok(Woke::Deadline) => {
+                    menu.cancelling = None;
+                    deadline = None;
+                    break MenuAction::Redraw;
+                }
+                Ok(Woke::Gone) | Err(_) => break MenuAction::Done(Chosen::Cancelled),
+            };
+            let action = apply(menu, key);
+            // Armed only by its first press and taken back at the next key, as on a form.
+            deadline = _armed_until(menu.cancelling);
+            match action {
+                MenuAction::Ignored => continue,
+                other => break other,
             }
         };
         if let MenuAction::Done(chosen) = action {
@@ -337,6 +456,24 @@ mod tests {
         assert!(plain(&wide).iter().any(|line| line.starts_with("   1) option 0")), "numbers right-aligned to two digits");
     }
 
+    /// Ctrl+C cancels when pressed twice in a row, as on a form: the first press says, in bold in
+    /// place of the keys line, what a second would do. Any other key takes it back — one that
+    /// changes nothing still repaints, to take the line away.
+    #[test]
+    fn ctrl_c_cancels_only_when_pressed_twice_in_a_row() {
+        let mut menu = menu();
+        assert_eq!(apply(&mut menu, Key::CtrlC), MenuAction::Redraw);
+        assert_eq!(plain(&menu).last().map(String::as_str), Some("press ctrl+c again to cancel"));
+        assert_eq!(render(&menu, 120).last(), Some(&_style("press ctrl+c again to cancel").bold().to_string()));
+        assert_eq!(apply(&mut menu, Key::CtrlC), MenuAction::Done(Chosen::Cancelled));
+
+        let mut menu = self::menu();
+        apply(&mut menu, Key::CtrlC);
+        assert_eq!(apply(&mut menu, Key::Char('x')), MenuAction::Redraw, "the line comes off");
+        assert_eq!(plain(&menu).last().map(String::as_str), Some("type a number · enter picks · esc cancels"));
+        assert_eq!(apply(&mut menu, Key::CtrlC), MenuAction::Redraw, "a first press again");
+    }
+
     /// A zeroth option is numbered 0 and drawn first, whenever it was added — the one that stands
     /// apart, a new item beside the list — and the rest keep counting from 1, so each number is its
     /// option's index. 0 is only on offer when it is there.
@@ -391,6 +528,92 @@ mod tests {
         apply(&mut eleven, Key::Char('0'));
         assert_eq!(apply(&mut eleven, Key::Enter), MenuAction::Done(Chosen::Picked(10)));
         assert!(plain(&eleven).iter().any(|line| line.starts_with("   0) new")), "numbers right-aligned to two digits");
+    }
+
+    /// Twenty options on a screen of ten lines: room for seven between the question and the prompt.
+    fn long() -> Menu {
+        let mut menu = (1..=20).fold(Menu::new("Which?"), |menu, at| menu.pick(format!("option {at}")));
+        menu.height = 10;
+        menu
+    }
+
+    /// The numbers of the options in view, in order.
+    fn shown(menu: &Menu) -> Vec<usize> {
+        let numbered = |line: &String| line.trim_start().split(')').next()?.parse().ok();
+        plain(menu).iter().filter_map(numbered).collect()
+    }
+
+    /// A list longer than the screen shows a window of it, the question above and the prompt
+    /// below standing still. The keys line says how much is out of view each way — which is also
+    /// what ↑ and ↓ bring in — and says nothing of it once the list fits.
+    #[test]
+    fn a_menu_longer_than_the_screen_scrolls_between_the_question_and_the_prompt() {
+        let mut menu = long();
+        let drawn = plain(&menu);
+        assert_eq!(drawn.len(), 10, "{drawn:#?}");
+        assert_eq!((drawn[0].as_str(), drawn[8].as_str()), ("Which?", "> ▏"));
+        assert_eq!(shown(&menu), (1..=7).collect::<Vec<_>>());
+        assert_eq!(drawn[9], "↓ 13 more · type a number · enter picks · esc cancels");
+
+        assert_eq!(apply(&mut menu, Key::ArrowDown), MenuAction::Redraw);
+        assert_eq!(shown(&menu), (2..=8).collect::<Vec<_>>());
+        assert_eq!(plain(&menu)[9], "↑ 1 more · ↓ 12 more · type a number · enter picks · esc cancels");
+        apply(&mut menu, Key::PageDown);
+        assert_eq!(shown(&menu), (9..=15).collect::<Vec<_>>(), "a page: as many as are in view");
+        apply(&mut menu, Key::PageDown);
+        assert_eq!(shown(&menu), (14..=20).collect::<Vec<_>>(), "the last page ends with the list");
+        assert_eq!(apply(&mut menu, Key::PageDown), MenuAction::Ignored, "nowhere further");
+        assert_eq!(plain(&menu)[9], "↑ 13 more · type a number · enter picks · esc cancels");
+        apply(&mut menu, Key::PageUp);
+        apply(&mut menu, Key::PageUp);
+        assert_eq!(shown(&menu), (1..=7).collect::<Vec<_>>());
+        assert_eq!(apply(&mut menu, Key::ArrowUp), MenuAction::Ignored, "already at the top");
+
+        menu.height = 30;
+        assert_eq!(shown(&menu), (1..=20).collect::<Vec<_>>(), "a screen that grew shows it all");
+        assert_eq!(plain(&menu).last().map(String::as_str), Some("type a number · enter picks · esc cancels"));
+    }
+
+    /// A number typed brings its option into view, scrolling no further than that; one already in
+    /// view moves nothing. Erasing a digit is typing too.
+    #[test]
+    fn typing_a_number_brings_its_option_into_view() {
+        let mut menu = long();
+        apply(&mut menu, Key::Char('1'));
+        assert_eq!(shown(&menu), (1..=7).collect::<Vec<_>>(), "1 is in view already");
+        apply(&mut menu, Key::Char('5'));
+        assert_eq!(shown(&menu), (9..=15).collect::<Vec<_>>(), "15 comes in at the bottom");
+        apply(&mut menu, Key::Backspace);
+        assert_eq!(shown(&menu), (1..=7).collect::<Vec<_>>(), "1 again, at the top");
+        assert_eq!(apply(&mut menu, Key::Enter), MenuAction::Done(Chosen::Picked(0)));
+    }
+
+    /// The wheel scrolls three lines a notch, stopping at the ends; a click is nothing.
+    #[test]
+    fn the_wheel_scrolls_the_list() {
+        let mut menu = long();
+        let report = |seq: &str| Key::UnknownEscSeq(seq.chars().collect());
+        assert_eq!(apply(&mut menu, report("[<65;5;5M")), MenuAction::Redraw);
+        assert_eq!(shown(&menu), (4..=10).collect::<Vec<_>>());
+        assert_eq!(apply(&mut menu, report("[<0;5;5M")), MenuAction::Ignored, "a click");
+        apply(&mut menu, report("[<64;5;5M"));
+        assert_eq!(apply(&mut menu, report("[<64;5;5M")), MenuAction::Ignored, "at the top already");
+    }
+
+    /// However short the screen, the menu is never drawn taller than it — the repaint climbs back
+    /// over exactly what it drew — as long as there is a line for one option among the rest.
+    #[test]
+    fn a_menu_is_never_taller_than_its_screen() {
+        for height in 5..=25 {
+            let mut menu = long();
+            menu.height = height;
+            apply(&mut menu, Key::Char('9'));
+            assert!(plain(&menu).len() <= height, "{height}: {:#?}", plain(&menu));
+            apply(&mut menu, Key::Char('9'));
+            apply(&mut menu, Key::Enter);
+            assert!(menu.refused.is_some(), "there is no 99: a line more below the list");
+            assert!(plain(&menu).len() <= height, "{height}: {:#?}", plain(&menu));
+        }
     }
 
     /// No line may exceed the width it was drawn for — a wrapped line breaks the repaint, exactly

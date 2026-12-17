@@ -3,7 +3,7 @@
 //! whichever door was used.
 
 use crate::comments::{self, Comments};
-use crate::{Accepts, Choice, Condition, Form, Item, Warning};
+use crate::{date_format, Accepts, Choice, Condition, Form, Item, Warning};
 
 /// How a definition's `check_if` / `enabled_if` predicates get answered — or `None` when nobody
 /// offered to answer them. The strings are opaque here: what "path:zed" means is the caller's
@@ -59,14 +59,15 @@ pub(crate) fn from_toml(text: &str, resolve: Resolver) -> Result<Form, String> {
         form.title =
             Some(title.as_str().ok_or("`title` must be a string")?.to_string());
     }
-    for (key, field) in [("aligned", 0), ("mirror_duplicates", 1), ("scrub_colors", 2)] {
+    let switches = [
+        ("aligned", &mut form.aligned),
+        ("mirror_duplicates", &mut form.mirror_duplicates),
+        ("scrub_colors", &mut form.scrub_colors),
+        ("searchable", &mut form.searchable),
+    ];
+    for (key, field) in switches {
         if let Some(value) = table.get(key) {
-            let on = value.as_bool().ok_or_else(|| format!("`{key}` must be a boolean"))?;
-            match field {
-                0 => form.aligned = on,
-                1 => form.mirror_duplicates = on,
-                _ => form.scrub_colors = on,
-            }
+            *field = value.as_bool().ok_or_else(|| format!("`{key}` must be a boolean"))?;
         }
     }
     let items = table
@@ -133,8 +134,31 @@ pub(crate) fn from_toml(text: &str, resolve: Resolver) -> Result<Form, String> {
                 accepts: match entry.get("accepts").map(toml::Value::as_str) {
                     None | Some(Some("anything")) => Accepts::Anything,
                     Some(Some("file-name")) => Accepts::FileName,
+                    Some(Some("number")) => {
+                        let bound = |key: &str| {
+                            let integer = |v: &toml::Value| {
+                                v.as_integer().ok_or_else(|| at(&format!("`{key}` must be an integer")))
+                            };
+                            entry.get(key).map(integer).transpose()
+                        };
+                        _number(bound("min")?, bound("max")?).map_err(|why| at(&why))?
+                    }
+                    Some(Some("date")) => {
+                        let format = match entry.get("format") {
+                            None => date_format::ISO_DATE,
+                            Some(v) => v.as_str().ok_or_else(|| at("`format` must be a string"))?,
+                        };
+                        if let Some(why) = date_format::problem(format) {
+                            return Err(at(&format!("`format` {why}")));
+                        }
+                        Accepts::Date { format: format.to_string() }
+                    }
+                    Some(Some("secret")) => Accepts::Secret,
                     Some(_) => {
-                        return Err(at("`accepts` is \"anything\" (the default) or \"file-name\""))
+                        return Err(at(
+                            "`accepts` is \"anything\" (the default), \"file-name\", \"number\", \"date\" \
+                             or \"secret\"",
+                        ))
                     }
                 },
             }),
@@ -154,9 +178,21 @@ pub(crate) fn from_toml(text: &str, resolve: Resolver) -> Result<Form, String> {
                 };
                 form.items.push(Item::Stepper { label, options, chosen });
             }
+            "rows" => {
+                let label = field("label")?.to_string();
+                let listed = match entry.get("rows") {
+                    None => Some(Vec::new()),
+                    Some(rows) => rows.as_array().and_then(|rows| {
+                        rows.iter().map(|row| row.as_str().map(str::to_string)).collect()
+                    }),
+                };
+                let rows = listed.ok_or_else(|| at("`rows` must be an array of strings"))?;
+                form.items.push(Item::Rows { label, rows });
+            }
             other => {
                 return Err(at(&format!(
-                    "unknown kind {other:?} — the kinds are comment, checkboxes, radio, stepper, text"
+                    "unknown kind {other:?} — the kinds are comment, checkboxes, radio, stepper, \
+                     text, rows"
                 )))
             }
         }
@@ -388,6 +424,7 @@ pub(crate) fn from_args(args: impl Iterator<Item = String>) -> Result<Form, Stri
             "--aligned" => form.aligned = true,
             "--mirror-duplicates" => form.mirror_duplicates = true,
             "--scrub-colors" => form.scrub_colors = true,
+            "--searchable" => form.searchable = true,
             "--comment" => form.items.push(Item::Comment(value("--comment")?)),
             "--checkbox" => {
                 let (label, options, picked) = _choice_spec(&value("--checkbox")?)?;
@@ -429,20 +466,46 @@ pub(crate) fn from_args(args: impl Iterator<Item = String>) -> Result<Form, Stri
                 };
                 form.items.push(Item::Stepper { label, options, chosen });
             }
-            flag @ ("--text" | "--file-name") => {
+            flag @ ("--text" | "--file-name" | "--number" | "--date" | "--secret") => {
                 let spec = value(flag)?;
                 let (label, prefill) = match spec.split_once('=') {
                     Some((label, prefill)) => (label.trim().to_string(), prefill.trim().to_string()),
                     None => (spec.trim().to_string(), String::new()),
                 };
-                let accepts = if flag == "--file-name" { Accepts::FileName } else { Accepts::Anything };
+                let (label, accepts) = match flag {
+                    "--file-name" => (label, Accepts::FileName),
+                    // `Label: FORMAT`, the format optional.
+                    "--date" => {
+                        let (label, format) = match label.split_once(':') {
+                            None => (label, date_format::ISO_DATE.to_string()),
+                            Some((label, format)) => (label.trim().to_string(), format.trim().to_string()),
+                        };
+                        if let Some(why) = date_format::problem(&format) {
+                            return Err(format!("--date {label:?}: {why}"));
+                        }
+                        (label, Accepts::Date { format })
+                    }
+                    "--secret" => (label, Accepts::Secret),
+                    // `Label: MIN..MAX`, the range optional and either end of it open.
+                    "--number" => match label.split_once(':') {
+                        None => (label, Accepts::Number { min: None, max: None }),
+                        Some((label, range)) => {
+                            let label = label.trim().to_string();
+                            match _range(range) {
+                                Ok(accepts) => (label, accepts),
+                                Err(why) => return Err(format!("--number {label:?}: {why}")),
+                            }
+                        }
+                    },
+                    _ => (label, Accepts::Anything),
+                };
                 form.items.push(Item::Text { label, value: prefill, accepts });
             }
             other => {
                 return Err(format!(
                     "unknown flag {other:?} — the flags are --title, --comment, --checkbox, \
-                     --radio, --stepper, --text, --file-name, --aligned, --mirror-duplicates, \
-                     --scrub-colors"
+                     --radio, --stepper, --text, --file-name, --number, --date, --secret, \
+                     --aligned, --mirror-duplicates, --scrub-colors, --searchable"
                 ))
             }
         }
@@ -452,6 +515,29 @@ pub(crate) fn from_args(args: impl Iterator<Item = String>) -> Result<Form, Stri
     }
     _reject_duplicate_labels(&form)?;
     Ok(form)
+}
+
+/// `1..12` → a number from 1 to 12. Either end may be left open — `0..` is any number from
+/// 0 up, `..` any number at all — and both are inclusive, as `1..12` is in a shell's brace
+/// expansion: a flag is typed in a shell, and Rust's half-open reading would surprise there.
+fn _range(range: &str) -> Result<Accepts, String> {
+    let (min, max) = range.trim().split_once("..").ok_or_else(|| {
+        format!("{:?} is no range — write MIN..MAX, either end left open", range.trim())
+    })?;
+    let end = |end: &str| match end.trim() {
+        "" => Ok(None),
+        end => end.parse::<i64>().map(Some).map_err(|_| format!("{end:?} is not a whole number")),
+    };
+    _number(end(min)?, end(max)?)
+}
+
+/// A number field's [`Accepts`], refused when nothing can be in its range: a definition saying
+/// so is a typo, where a builder given an empty range has been told to object to everything.
+fn _number(min: Option<i64>, max: Option<i64>) -> Result<Accepts, String> {
+    match (min, max) {
+        (Some(min), Some(max)) if min > max => Err(format!("no number is from {min} to {max}")),
+        _ => Ok(Accepts::Number { min, max }),
+    }
 }
 
 /// What the flag door gives every group: no sub-titles, everything selectable. Flags describe a
@@ -492,7 +578,8 @@ fn _reject_duplicate_labels(form: &Form) -> Result<(), String> {
             | Item::Radio { label, .. }
             | Item::Stepper { label, .. }
             | Item::Text { label, .. }
-            | Item::Grid { label, .. } => label,
+            | Item::Grid { label, .. }
+            | Item::Rows { label, .. } => label,
         };
         // An empty label is deliberate anonymity (an embedded group whose owner reads `items`
         // directly), so several may coexist — they never become answer keys.
@@ -739,13 +826,14 @@ mod tests {
     #[test]
     fn the_form_flags_load_from_both_doors() {
         let toml_form = Form::from_toml(
-            "aligned = true\nmirror_duplicates = true\n[[item]]\nkind = \"text\"\nlabel = \"x\"",
+            "aligned = true\nmirror_duplicates = true\nsearchable = true\n[[item]]\nkind = \"text\"\nlabel = \"x\"",
         )
         .unwrap();
-        assert!(toml_form.aligned && toml_form.mirror_duplicates);
+        assert!(toml_form.aligned && toml_form.mirror_duplicates && toml_form.searchable);
+        assert!(!toml_form.scrub_colors, "what a file leaves out stays off");
         let args_form =
-            Form::from_args(["--aligned", "--mirror-duplicates", "--text", "x"]).unwrap();
-        assert!(args_form.aligned && args_form.mirror_duplicates);
+            Form::from_args(["--aligned", "--mirror-duplicates", "--searchable", "--text", "x"]).unwrap();
+        assert!(args_form.aligned && args_form.mirror_duplicates && args_form.searchable);
         assert!(Form::from_toml("aligned = \"yes\"\n[[item]]\nkind = \"text\"\nlabel = \"x\"")
             .unwrap_err()
             .contains("boolean"));
@@ -846,6 +934,138 @@ mod tests {
         let a = |args: &[&str]| Form::from_args(args.iter().copied()).unwrap_err();
         assert!(a(&["--stepper", "U: 1, 2 = 1, 2"]).contains("one value"));
         assert!(a(&["--stepper", "U: 1, 2 = 3"]).contains("not an option"));
+    }
+
+    /// Number, date and secret fields load from both doors as file names do: `accepts` with a
+    /// number's optional `min` and `max` in a file, `--number "Label: MIN..MAX = value"`, `--date`
+    /// and `--secret` on a command line — where the range reads as a shell's brace expansion
+    /// does, both ends in.
+    #[test]
+    fn numbers_dates_and_secrets_load_from_both_doors() {
+        let accepts = |form: &Form| -> Vec<Accepts> {
+            let field = |item: &Item| match item {
+                Item::Text { accepts, .. } => Some(accepts.clone()),
+                _ => None,
+            };
+            form.items.iter().filter_map(field).collect()
+        };
+        let number = |min, max| Accepts::Number { min, max };
+        let file = Form::from_toml(
+            r#"
+            [[item]]
+            kind = "text"
+            label = "Month"
+            accepts = "number"
+            min = 1
+            max = 12
+            value = "6"
+            [[item]]
+            kind = "text"
+            label = "Count"
+            accepts = "number"
+            [[item]]
+            kind = "text"
+            label = "Due"
+            accepts = "date"
+            [[item]]
+            kind = "text"
+            label = "Start"
+            accepts = "date"
+            format = "HH:MM"
+            [[item]]
+            kind = "text"
+            label = "Key"
+            accepts = "secret"
+            "#,
+        )
+        .unwrap();
+        let date = |format: &str| Accepts::Date { format: format.into() };
+        assert_eq!(
+            accepts(&file),
+            [number(Some(1), Some(12)), number(None, None), date("YYYY-MM-DD"), date("HH:MM"), Accepts::Secret]
+        );
+        assert_eq!(file.text_value("Month"), Some("6"));
+        let flags = Form::from_args([
+            "--number", "Month: 1..12 = 6",
+            "--number", "Count: 0..",
+            "--number", "Below: ..-1",
+            "--number", "Any",
+            "--date", "Due = 2026-12-04",
+            "--date", "Start: HH:MM = 09:30",
+            "--secret", "Key = hunter2",
+        ])
+        .unwrap();
+        assert_eq!(
+            accepts(&flags),
+            [
+                number(Some(1), Some(12)),
+                number(Some(0), None),
+                number(None, Some(-1)),
+                number(None, None),
+                date("YYYY-MM-DD"),
+                date("HH:MM"),
+                Accepts::Secret,
+            ]
+        );
+        assert_eq!(
+            [flags.text_value("Month"), flags.text_value("Due"), flags.text_value("Start"), flags.text_value("Key")],
+            [Some("6"), Some("2026-12-04"), Some("09:30"), Some("hunter2")]
+        );
+    }
+
+    /// A number's bounds are refused where they are wrong — not whole numbers, no range at all, or
+    /// a range nothing is in, which in a definition is a typo.
+    #[test]
+    fn a_number_s_range_mistakes_are_refused() {
+        let e = |keys: &str| {
+            Form::from_toml(&format!("[[item]]\nkind = \"text\"\nlabel = \"M\"\naccepts = \"number\"\n{keys}"))
+                .unwrap_err()
+        };
+        assert!(e("min = \"one\"").contains("`min` must be an integer"));
+        assert!(e("max = 1.5").contains("`max` must be an integer"));
+        assert!(e("min = 5\nmax = 1").contains("no number is from 5 to 1"));
+        let a = |spec: &str| Form::from_args(["--number", spec]).unwrap_err();
+        assert!(a("M: 1-12").contains("is no range"), "{}", a("M: 1-12"));
+        assert!(a("M: one..12").contains("\"one\" is not a whole number"));
+        assert!(a("M: 5..1 = 3").contains("no number is from 5 to 1"));
+    }
+
+    /// A date's format is refused where it makes no sense — a letter that makes no part, nothing
+    /// to type, or not a string — through either door. Each error names the field.
+    #[test]
+    fn a_date_s_format_mistakes_are_refused() {
+        let e = |format: &str| {
+            Form::from_toml(&format!("[[item]]\nkind = \"text\"\nlabel = \"Due\"\naccepts = \"date\"\n{format}"))
+                .unwrap_err()
+        };
+        assert_eq!(
+            e("format = \"YYYY-M-DD\""),
+            "item 1: `format` \"YYYY-M-DD\" has a lone M — write each part as YYYY, YY, MM, DD, HH, MM or SS"
+        );
+        assert!(e("format = \"--\"").contains("has no part to type"));
+        assert!(e("format = 8").contains("`format` must be a string"));
+        let a = |spec: &str| Form::from_args(["--date", spec]).unwrap_err();
+        assert_eq!(
+            a("Due: DD/MM/YYY"),
+            "--date \"Due\": \"DD/MM/YYY\" has a lone Y — write each part as YYYY, YY, MM, DD, HH, MM or SS"
+        );
+    }
+
+    /// A rows item loads from a file with the rows it opens with, or none; its mistakes are
+    /// refused where they are, and its label is an answer's key like any other.
+    #[test]
+    fn rows_load_from_a_file() {
+        let item = |rest: &str| format!("[[item]]\nkind = \"rows\"\nlabel = \"Errands\"\n{rest}");
+        let form = Form::from_toml(&item("rows = [\"bank\", \"\", \"gym\"]")).unwrap();
+        let rows = ["bank", "", "gym"].map(String::from).to_vec();
+        assert_eq!(form.items, [Item::Rows { label: "Errands".into(), rows }]);
+        let bare = Form::from_toml(&item("")).unwrap();
+        assert_eq!(bare.items, [Item::Rows { label: "Errands".into(), rows: Vec::new() }]);
+        let e = |text: &str| Form::from_toml(text).unwrap_err();
+        assert!(e(&item("rows = \"bank\"")).contains("`rows` must be an array of strings"));
+        assert!(e(&item("rows = [1]")).contains("`rows` must be an array of strings"));
+        let twice = format!("{}\n{}", item(""), item(""));
+        assert!(e(&twice).contains("share the label"));
     }
 
     /// A `chosen` condition names a stepper's value as it names a radio's: checked when the file
